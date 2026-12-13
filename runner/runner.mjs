@@ -25,6 +25,11 @@ const PROMPT = readFileSync(join(HERE, 'agent-prompt.md'), 'utf8');
 const PROMPT_LAB = readFileSync(join(HERE, 'lab-agent-prompt.md'), 'utf8');
 const PROMPT_WRITING = readFileSync(join(HERE, 'writing-prompt.md'), 'utf8');
 const PROMPT_PLAN = readFileSync(join(HERE, 'lab-plan-prompt.md'), 'utf8');
+// The local Gemma tends to copy a command straight out of the prompt as a bare `call:opencli …`
+// pseudo-tool-call; oMLX's strict parser drops it, the model answers with empty text, and the run
+// ends "successfully" having done nothing. Naming the Bash tool and its `command` argument, at the
+// end of the system prompt, reliably makes it emit a real tool call instead (tested 3/3 empty->valid).
+const LOCAL_TOOL_NOTE = '\n\n# How to act\nEvery shell command is run through the Bash tool. Call the Bash tool with its argument named `command`; never write a command as bare text.\n';
 const LAB_SESSIONS = ['instructions', 'vm'];
 const DENY = JSON.parse(readFileSync(join(HERE, 'denylist.json'), 'utf8'));
 const VISION_MODEL = process.env.LABCTL_VISION_MODEL ?? 'gemma-4-12B-it-oQ4e-mtp'; // keep in sync with labctl.mjs's own default
@@ -133,6 +138,7 @@ function* events(msg, st) {
   if (msg.type === 'system' && msg.subtype === 'init') yield { kind: 'session', id: msg.session_id };
   if (msg.type === 'assistant') for (const c of msg.message?.content ?? []) {
     if (c.type === 'thinking' && c.thinking?.trim()) yield { kind: 'think', text: clip(c.thinking.trim(), 500) };
+    if ((c.type === 'text' && c.text.trim()) || c.type === 'tool_use') st.acted = true;
     if (c.type === 'text' && c.text.trim()) yield { kind: 'text', text: c.text };
     if (c.type === 'tool_use') {
       const cmd = c.input?.command ?? '';
@@ -157,7 +163,10 @@ function* events(msg, st) {
   }
   if (msg.type === 'result') {
     const limit = /hit your .*limit/i.test(msg.result ?? ''); // plan usage limit comes back as a "successful" result
-    yield { kind: 'done', text: msg.result, cost: msg.total_cost_usd, turns: msg.num_turns, error: msg.is_error || limit, subtype: limit ? 'usage limit' : msg.subtype, usage: msg.usage, apiMs: msg.duration_api_ms };
+    // "success" with no text and no tool call means the model never acted (oMLX dropped its tool call,
+    // then claude retried and gave up). Report that as an error, not as a finished task.
+    const empty = !msg.is_error && !limit && !st.acted;
+    yield { kind: 'done', text: empty ? 'The model produced no response, so nothing was done. Try the task again.' : msg.result, cost: msg.total_cost_usd, turns: msg.num_turns, error: msg.is_error || limit || empty, subtype: limit ? 'usage limit' : empty ? 'no response' : msg.subtype, usage: msg.usage, apiMs: msg.duration_api_ms };
   }
 }
 
@@ -187,7 +196,7 @@ function startTask(res, { task, tabUrl = '', provider = 'claude', model = 'haiku
   const g = guard(['Bash(opencli browser --session task *)', 'Bash(ttw *)', ...(lab ? ['Bash(opencli browser --session instructions *)', 'Bash(opencli browser --session vm *)', 'Bash(labctl *)'] : []), ...(grantRead ? [`Read(/${SHOTS}/**)`] : []), ...(search ? ['WebSearch'] : [])], m.local);
   child = spawn('claude', ['-p', wrapped, ...(sessionId ? ['--resume', sessionId] : []),
     '--model', m.model, '--effort', effort,
-    '--system-prompt', lab ? PROMPT_LAB : PROMPT, '--tools', tools,
+    '--system-prompt', (lab ? PROMPT_LAB : PROMPT) + (m.local ? LOCAL_TOOL_NOTE : ''), '--tools', tools,
     ...g.args,
     '--permission-mode', 'dontAsk', '--max-turns', '60', '--max-budget-usd', String(Number(maxBudgetUsd) || 0.5),
     '--system-prompt-snapshot', 'off', // follow-ups use the current prompt, not the one recorded when the conversation began
@@ -220,10 +229,11 @@ function startTask(res, { task, tabUrl = '', provider = 'claude', model = 'haiku
 // it) and does its own independent spawn.
 function spawnClaudeCollect({ wrapped, provider, model, effort, systemPrompt, tools, allowedTools, maxBudgetUsd, sessionId, env, send, st }) {
   const g = guard(allowedTools), m = modelFor(provider, model, { url: env.LABCTL_VISION_URL, model: env.LABCTL_VISION_MODEL });
+  st.acted = false; // fresh per claude invocation; plan mode reuses one st across the planner and fallback calls
   return new Promise(resolve => {
     const c = spawn('claude', ['-p', wrapped, ...(sessionId ? ['--resume', sessionId] : []),
       '--model', m.model, '--effort', effort,
-      '--system-prompt', systemPrompt, '--tools', tools,
+      '--system-prompt', systemPrompt + (m.local && tools ? LOCAL_TOOL_NOTE : ''), '--tools', tools,
       ...g.args,
       '--permission-mode', 'dontAsk', '--max-turns', '30', '--max-budget-usd', String(Number(maxBudgetUsd) || 0.15),
       '--system-prompt-snapshot', 'off',
