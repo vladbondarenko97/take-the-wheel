@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>engine fixture</title>
+<body style="margin:20px;font:15px system-ui"><h1>Fixture <a href="#h">heading link</a></h1><p id="out">nothing yet</p>
+<script>const out = s => { document.getElementById('out').textContent = s; };</script>
+<button id="plain" onclick="out('plain ' + event.isTrusted + ' ' + event.detail)">Save draft</button>
+<button id="ctx" oncontextmenu="event.preventDefault(); out('context menu')" ondblclick="out('double')">Right click me</button>
+<button id="hold">Hold me</button><script>{ let t; hold.onpointerdown = () => t = performance.now(); hold.onpointerup = () => out('held ' + (performance.now() - t > 900)); }</script>
+<button id="mod" onclick="out('shift ' + event.shiftKey)">Mod</button> <span id="hov" onmouseenter="out('hovered')" style="cursor:pointer">Hover zone</span>
+<div id="late"></div><button onclick="setTimeout(() => late.textContent = 'Arrived late', 700)">Load more</button>
+<form onsubmit="event.preventDefault(); out('searched ' + q.value)"><input id="q" type="search" aria-label="Search products"></form>
+<label>Email <input id="email" oninput="this.dataset.seen = this.value"></label>
+<input type="password" id="pw" aria-label="Password" value="hunter2">
+<div contenteditable id="rich" aria-label="Message" style="border:1px solid;min-height:20px">old text</div>
+<label>Country <select id="country" onchange="out('country ' + value)"><option value="">Pick</option><option value="ro">Romania</option><option value="us">United States</option></select></label>
+<label style="display:inline-block"><input type="checkbox" id="tos" style="position:absolute;opacity:0;width:0;height:0"> I agree to the terms</label>
+<button onclick="out('confirm ' + confirm('Really delete?'))">Delete</button> <button onclick="alert('hi there'); out('alerted')">Alert</button> <button onclick="out('prompt ' + prompt('Name?'))">Prompt</button>
+<a id="blank" href="two.html" target="_blank" rel="noopener">Open in new tab</a> <a id="nav" href="two.html">Go to two</a> <a id="dl" href="data.csv" download="data.csv">Download CSV</a>
+<input type="file" id="file" aria-label="Resume" onchange="files[0].text().then(t => out('file ' + files[0].name + ' ' + t))">
+<button onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => out('picker ' + i.files[0].name); i.click()">Choose photo</button>
+<div id="zone" style="width:200px;height:40px;border:2px dashed" ondragover="event.preventDefault()" ondrop="event.preventDefault(); out('dropped ' + (event.dataTransfer.files[0]?.name ?? event.dataTransfer.getData('text')))">Drop zone</div>
+<div id="card" draggable="true" style="width:80px;background:#ddd" ondragstart="event.dataTransfer.setData('text', 'card-7')">Card 7</div>
+<canvas id="cv" width="200" height="60" style="background:#eef" onclick="out('canvas ' + Math.round(event.offsetX) + ',' + Math.round(event.offsetY))"></canvas>
+<input type="range" id="vol" min="0" max="100" value="0" style="width:200px" aria-label="Volume">
+<div id="host"></div><script>host.attachShadow({ mode: 'closed' }).innerHTML = '<button onclick="document.getElementById(\'out\').textContent = \'shadow ok\'">Shadow button</button>';</script>
+<div style="position:relative;width:220px;height:40px"><button id="under" onclick="out('under clicked')" style="width:200px;height:36px">Covered button</button><div id="cover" style="position:absolute;inset:0;background:#fffc">Cookie wall</div></div>
+<section style="display:contents">Boxless words <div><button onclick="out('boxless ok')">In a boxless section</button></div></section>
+<div style="visibility:hidden">invisible words <button style="visibility:visible">Shown again</button></div>
+<div id="pane" style="height:60px;width:200px;overflow:auto;border:1px solid"><div style="height:900px">pane top</div>pane bottom</div>
+<button onclick="console.error('boom 42'); fetch('data.csv?api=1')">Log and fetch</button>
+<div style="height:1200px"></div><div id="frame"></div><script>frame.innerHTML = `<iframe width="400" height="200" style="border:7px solid #ccc;padding:5px" src="http://localhost:${location.port}/frame.html"></iframe>`;</script>
+<script>{ // the browser's own WebMCP where it has one, else a stand-in with the same shape
+  const tool = { name: 'add', description: 'Adds numbers', inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } }, execute: async x => String(x.a + x.b) };
+  if (document.modelContext?.registerTool) document.modelContext.registerTool(tool); else document.modelContext = { getTools: async () => [tool], executeTool: async (t, i) => t.execute(JSON.parse(i)) };
+}</script>

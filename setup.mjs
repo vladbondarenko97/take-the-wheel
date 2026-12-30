@@ -2,7 +2,7 @@
 // so it survives reboot without a terminal open. Loading the two Chrome extensions stays manual —
 // Chrome doesn't allow silent extension installs on an unmanaged profile.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, symlinkSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join } from 'node:path';
 
@@ -152,15 +152,27 @@ function installAutostart() {
   warn(`no autostart wired up for platform "${platform()}" yet — run \`node runner/runner.mjs\` manually`);
 }
 
+// `ttw` from any shell (and from Claude Code): a link in the first personal bin folder that is already on PATH.
+function linkTtw() {
+  step('ttw command');
+  if (WIN) return warn(`run it as: node "${join(HERE, 'runner', 'bin', 'ttw')}"`);
+  const dir = [join(homedir(), '.local', 'bin'), join(homedir(), 'bin')].find(d => process.env.PATH.split(':').includes(d)), src = join(HERE, 'runner', 'bin', 'ttw');
+  if (!dir) return warn(`no ~/.local/bin or ~/bin on PATH; use ${src}`);
+  const link = join(dir, 'ttw');
+  try { mkdirSync(dir, { recursive: true }); symlinkSync(src, link); } catch (e) { if (e.code !== 'EEXIST') return warn(e.message); }
+  ok(`${link} (try: ttw open example.com && ttw state)`);
+}
+
 checkNode();
 installDeps();
-ensureOpencli();
-runDoctor();
+if (process.argv.includes('--lab')) { ensureOpencli(); runDoctor(); } // only lab mode still drives its tabs through OpenCLI
 installAutostart();
+linkTtw();
 
 console.log(`
 Still manual (Chrome won't let this be scripted):
-  1. Install the OpenCLI extension: https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
-  2. chrome://extensions -> Developer mode -> Load unpacked -> select "${join(HERE, 'extension')}"
-  3. Open the Take the Wheel side panel, paste the token the runner printed (also in runner/.token).
+  1. chrome://extensions -> Developer mode -> Load unpacked -> select "${join(HERE, 'extension')}" (already loaded: press its reload button once)
+  2. Open the Take the Wheel side panel and paste the token the runner printed (also in runner/.token). The dot turns green.
+  Lab mode only: run \`node setup.mjs --lab\` and install the OpenCLI extension:
+     https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
 `);

@@ -1,0 +1,1 @@
+navigator.mediaDevices.getUserMedia({ audio: true }).then(s => { s.getTracks().forEach(t => t.stop()); document.getElementById('s').textContent = '✓ Allowed. You can close this tab.'; }, e => { document.getElementById('s').textContent = `✗ ${e.message}. Change it in Chrome's site settings for this extension.`; });

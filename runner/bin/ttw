@@ -1,173 +1,240 @@
 #!/usr/bin/env node
-// ttw: generic page helpers for the Take the Wheel agent (wraps `opencli browser --session task …`).
-//   ttw page                         digest of the current page with ids (c=choice, i=input, a=advance, f=finish, m=image)
-//   ttw do <id>… [--finish]          click/check ids in order; after an advance, wait for the page to change; print new digest
-//                                    `next` = whatever ADVANCE button exists at that moment (for pages that reveal Next after answering)
-//   ttw fill <id> <text>             set a text input (or pick a <select> option) and print the digest
-//   ttw look [--annotate]            screenshot the viewport to a file the agent can Read
-//   ttw note <text>                  save notes about the current site for future runs
-import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, unlinkSync, statSync } from 'node:fs';
+// ttw: the browser, as shell commands. Talks to the runner, which passes commands to the extension's engine.
+// Agents get it on their PATH; from your own shell (or Claude Code) it drives a tab of its own: `ttw open https://…`, `ttw state`, `ttw close`.
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, unlinkSync, statSync, copyFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
 
-const HOME = join(homedir(), '.take-the-wheel');
-const SHOTS = join(HOME, 'shots'), SITES = join(HOME, 'sites'), STATE = join(HOME, 'state');
-for (const d of [SHOTS, SITES, STATE]) mkdirSync(d, { recursive: true });
-const RUN = (process.env.TTW_RUN_ID || 'default').replace(/[^\w-]/g, '');
-const STATE_FILE = join(STATE, RUN + '.json');
-const DIGEST = readFileSync(join(dirname(import.meta.dirname), 'digest.js'), 'utf8');
-const [cmd, ...args] = process.argv.slice(2);
+const HELP = `See:    page | state [--interactive] [--from ref] | text [--from ref] [--start N] | find "<words>" | look [--full] | zoom x0 y0 x1 y1
+Act:    click|dblclick|tripleclick|rclick|mclick <ref|css|x y> [--mods cmd+shift] [--force] | hold <target> <seconds> | hover <target>
+        type [target] "<text>" [--enter] [--slow] | key <keys…> [--repeat N] | fill <target> "<text>" | select <target> "<option>"
+        check|uncheck <target> | drag <from> <to> | scroll up|down|left|right [px] [--at target] | scroll <ref> | upload <target|chooser> <file…>
+        do <ids…> [--finish]   (ids from \`page\`)
+Go:     open <url> | back | forward | reload | tabs | tab new [url] | tab use <id> [--front] | tab close <id>
+Wait:   wait <seconds> | wait text "<text>" | wait selector "<css>" | wait idle | wait download   [--timeout seconds]
+Debug:  console [--errors] [--pattern re] | network [--pattern re] [--failed] [--body id] | eval "<js>" | resize W H [--mobile] | resize off
+Site:   tools | tool <name> '<json>' | dialog accept|dismiss ["text"] | downloads | gif start|stop | replay <name> [--set "Field=value"] | note "<text>"
+User:   ask "<question>" [--options "A|B"] | plan "<steps>" --sites a.com,b.com
+Yours:  run "<task>" [--model m] [--mode auto|ask|plan] [--url u] | runs | stop [id] | answer <ask id> "<text>" | close   (not available to agents)`;
 
-const oc = (...a) => {
-  try { return execFileSync('opencli', ['browser', '--session', 'task', ...a], { encoding: 'utf8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' }); }
-  catch (e) {
-    if (e.code === 'ETIMEDOUT') die('The browser stopped responding (a native dialog or popup may be blocking the tab). Stop and ask the user to dismiss it (Waiting for you).');
-    throw e;
-  }
-};
-// opencli 2.x wraps eval output as {"ok":true,"data":…}; 1.x printed the bare value.
-const evalJs = js => { const out = oc('eval', js).trim(); try { const o = JSON.parse(out); return o?.ok === true && 'data' in o ? o.data : out; } catch { return out; } };
-// Before acting, capture the page's alert/confirm/prompt so they can't freeze the tab. Confirms/prompts are cancelled, never accepted.
-const GUARD = `(()=>{if(!window.__ttwGuard){window.__ttwGuard=1;window.__ttwDialogs=[];const log=(k,m)=>window.__ttwDialogs.push(k+': '+String(m).slice(0,200));window.alert=m=>log('alert',m);window.confirm=m=>(log('confirm (cancelled)',m),false);window.prompt=m=>(log('prompt (cancelled)',m),null);}if(!window.__ttwAwake){window.__ttwAwake=1;const hid=Object.getOwnPropertyDescriptor(Document.prototype,'hidden').get,raf=window.requestAnimationFrame.bind(window),caf=window.cancelAnimationFrame.bind(window);window.requestAnimationFrame=cb=>hid.call(document)?-setTimeout(()=>cb(performance.now()),16):raf(cb);window.cancelAnimationFrame=id=>id<0?clearTimeout(-id):caf(id);}document.dispatchEvent(new CustomEvent('ttw-act'));return 1})()`; // ttw-act lifts the fx.js shield
-// __ttwAwake: Chrome runs no animation frames in a hidden/covered window, and players like Cengage's only show the next
-// question on one, so while hidden, requestAnimationFrame falls back to a timer (negative ids, so cancel can tell them apart).
-const guard = () => { try { oc('eval', GUARD); } catch {} };
+const HOME = process.env.TTW_HOME || join(homedir(), '.take-the-wheel');
+const SHOTS = join(HOME, 'shots'), SITES = join(HOME, 'sites'), STATE = join(HOME, 'state'), FILES = join(HOME, 'files');
+for (const d of [SHOTS, SITES, STATE, FILES]) mkdirSync(d, { recursive: true });
+const AGENT = !!process.env.TTW_RUN_ID, RUN = (process.env.TTW_RUN_ID || 'cli').replace(/[^\w-]/g, '');
+const STATE_FILE = join(STATE, RUN + '.json'), ROOT = dirname(dirname(realpathSync(import.meta.filename)));
+const BASE = `http://127.0.0.1:${process.env.TTW_PORT || 19826}`;
+const [cmd, ...raw] = process.argv.slice(2);
+
+const say = s => console.log(s), die = msg => { console.log(msg); process.exit(1); };
 const state = () => existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, 'utf8')) : { map: {}, notesShown: [] };
 const saveState = s => writeFileSync(STATE_FILE, JSON.stringify(s));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const s0 = () => state();
-const die = msg => { console.log(msg); process.exit(1); };
 
-const dialogs = []; // alerts/confirms captured by GUARD during this command
-function digest() {
-  const d = JSON.parse(evalJs(DIGEST));
-  dialogs.push(...(d.dialogs || []));
-  if (dialogs.length) d.text = d.text.replace(/\n/, `\nPAGE DIALOGS (captured, not shown): ${dialogs.join(' / ')}\n`);
-  const s = state();
-  s.map = d.map; s.fp = d.fp; s.host = d.host; s.cur = d.cur; s.total = d.total;
-  let notes = '';
-  const file = join(SITES, d.host + '.md');
-  if (d.host && existsSync(file) && !s.notesShown.includes(d.host)) {
-    notes = `NOTES FROM EARLIER RUNS ON ${d.host}:\n${readFileSync(file, 'utf8').trim()}\n---\n`;
-    s.notesShown.push(d.host);
-  }
-  // One-time nudge: after a few digests on a site with no notes, remind the agent to save some before finishing.
-  s.calls = (s.calls || 0) + 1;
-  if (d.host && !existsSync(file) && s.calls >= 2 && !(s.nudged || []).includes(d.host)) {
-    (s.nudged ??= []).push(d.host);
-    d.text += `\nREMINDER: no site notes for ${d.host} yet. Before your final message, save them: chain \`&& ttw note "…"\` onto your last command.`;
-  }
-  saveState(s);
-  return { ...d, text: notes + d.text };
+const VALUE = new Set(['mods', 'repeat', 'from', 'start', 'max', 'at', 'timeout', 'pattern', 'body', 'options', 'sites', 'model', 'mode', 'url', 'budget', 'effort', 'level', 'limit', 'tab']);
+const flags = { set: [] }, args = [];
+for (let i = 0; i < raw.length; i++) {
+  const m = raw[i].match(/^--([a-z]+)(?:=([\s\S]*))?$/);
+  if (!m) args.push(raw[i]); else if (m[1] === 'set') flags.set.push(m[2] ?? raw[++i]); else flags[m[1]] = VALUE.has(m[1]) ? m[2] ?? raw[++i] : true;
 }
 
-// `opencli check` verifies right after its click, but Chrome throttles a background/occluded window, so the
-// page's handler often hasn't run yet ("not_checkable"), and opencli 2.x won't send native input to it at all.
-// Wait for a click to land; if it never does, click it from JS (needs no focus) — only while it's still
-// unchecked, so a late click is never toggled back off.
-const jsClick = sel => { try { return String(evalJs(`(e => (e?.click(), !!e))(document.querySelector(${JSON.stringify(sel)}))`)) === 'true'; } catch { return false; } };
-async function nativeCheck(sel) {
-  const q = `document.querySelector(${JSON.stringify(sel)})`;
-  const checked = () => { try { return String(evalJs(`!!${q}?.checked`)) === 'true'; } catch { return false; } };
-  for (let t = 0; t < 4; t++) { if (checked()) return true; await sleep(500); }
-  try { oc('eval', `(${q}?.checked || ${q}?.click(), 1)`); } catch {}
-  for (let t = 0; t < 4; t++) { await sleep(500); if (checked()) return true; }
-  return false;
+async function http(method, path, body) {
+  let token; try { token = readFileSync(join(ROOT, '.token'), 'utf8').trim(); } catch { die('no runner token yet: start the runner first (node setup.mjs)'); }
+  let r; try { r = await fetch(BASE + path, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }); }
+  catch { die('the Take the Wheel runner is not running (node setup.mjs installs it)'); }
+  return r;
 }
-
-async function waitForChange(oldFp) {
-  for (let t = 0; t < 12; t++) {
-    await sleep(700);
-    try { const d = digest(); if (d.fp !== oldFp) return d; } catch {} // page may be mid-navigation
-  }
-  const d = digest();
-  return { ...d, text: 'WARNING: the page did not change after advancing.\n' + d.text };
+async function call(path, body) { const r = await http('POST', path, body), j = await r.json(); if (j.error) throw Object.assign(Error(j.error), { code: j.code }); return j; }
+let notes = [];
+async function op(name, a = {}) {
+  const r = await call('/browser', { run: RUN, op: name, args: { ...a, ...(flags.tab ? { tab: +flags.tab } : {}) } });
+  if (r?.notes) notes.push(...r.notes); return r;
 }
+const flush = () => { if (notes.length) say(notes.map(n => 'NOTE: ' + n).join('\n')); notes = []; };
+const done = r => { say(`${r.did ?? 'ok'}${r.closed ? ' (the tab closed)' : r.moved ? ` → ${r.url} "${r.title}"` : ''}`); };
 
-const run = async () => {
-  if (cmd === 'page') {
-    // `ttw do … && ttw page` (small models do this) would print the same digest twice in one result.
-    const shown = state().shown, d = digest();
-    return console.log(shown?.ppid === process.ppid && shown.fp === d.fp ? 'Same page as printed above (nothing changed since).' : d.text);
-  }
-
-  if (cmd === 'do') {
-    // --finish (submit / advance past the last question) only works when the user's own task asked to submit.
-    if (args.includes('--finish') && process.env.TTW_ALLOW_FINISH !== '1') die('refused: --finish needs the user to have asked to submit/finish in their task. Stop and ask (Waiting for you).');
-    const finishOk = args.includes('--finish');
-    // One advance per Bash call: the agent must read each new question before answering it.
-    // Commands chained with && share one shell, so the same parent pid means "you haven't seen the new page yet".
-    if (s0().advancePpid === process.ppid) die('refused: you already advanced in this command and have not read the new question yet. Read the digest above, then answer it in a separate call.');
-    const ids = args.filter(a => a !== '--finish');
-    const s = state();
-    if (!ids.length) die('usage: ttw do <id>… [--finish]');
-    // Radios keep only the last click, so "c1 c3 c4" on a single-answer question silently answers c4.
-    const radios = ids.filter(id => s.map[id]?.radio !== undefined);
-    const dup = radios.find((id, k) => radios.slice(k + 1).some(o => s.map[o].radio === s.map[id].radio));
-    if (dup) die(`refused: ${radios.filter(id => s.map[id].radio === s.map[dup].radio).join(' and ')} are radio buttons of one single-answer question: pick exactly one.`);
-    const lastQ = st => st.total && st.cur && st.cur >= st.total;
-    for (const id of ids) {
-      if (id === 'next') { if (lastQ(s) && !finishOk) die(`refused: this looks like the last question (${s.cur} of ${s.total}); advancing may submit. Stop here unless the user asked to submit.`); continue; }
-      const it = s.map[id];
-      if (!it) die(`unknown id ${id}: run \`ttw page\` first (ids change when the page changes)`);
-      if (it.kind === 'finish' && !finishOk) die(`refused: ${id} is a FINISH/submit button. Only use --finish if the user explicitly asked to submit.`);
-      if (it.kind === 'advance' && s.total && s.cur && s.cur >= s.total && !finishOk)
-        die(`refused: this looks like the last question (${s.cur} of ${s.total}); advancing may submit. Stop here unless the user asked to submit.`);
-    }
-    let advanced = false;
-    for (const id of ids) {
-      let it = s.map[id];
-      if (id === 'next') { // resolve now: answering may have just revealed the button
-        const d = digest();
-        const a = Object.values(d.map).find(x => x.kind === 'advance');
-        if (!a) die('no ADVANCE button is visible yet.\n' + d.text);
-        if (d.total && d.cur && d.cur >= d.total && !finishOk) die(`refused: this is the last question (${d.cur} of ${d.total}); stopping without advancing.\n` + d.text);
-        it = a; s.fp = d.fp;
-      }
-      guard();
-      try { oc(it.kind === 'native' ? 'check' : 'click', it.sel); }
-      catch (e) {
-        // A hidden/background window: opencli 1.x clicks but verifies too early (not_checkable), 2.x refuses to click at all.
-        const out = String(e.stdout || ''), hidden = /not dispatched|visible browser page/.test(out);
-        const ok = it.kind === 'native' ? (hidden || /not_checkable/.test(out)) && await nativeCheck(it.sel) : hidden && jsClick(it.sel);
-        if (!ok) die(`${id} failed: ${String(e.stdout || e.message).slice(0, 400)}\nRun \`ttw page\` and retry.`);
-      }
-      if (it.kind === 'advance' || it.kind === 'finish') advanced = true;
-    }
-    const out = advanced ? await waitForChange(s.fp) : digest();
-    if (advanced) { const s2 = state(); s2.advancePpid = process.ppid; saveState(s2); }
-    const s3 = state(); s3.shown = { ppid: process.ppid, fp: out.fp }; saveState(s3);
-    return console.log(out.text);
-  }
-
-  if (cmd === 'fill') {
-    const [id, ...rest] = args, it = state().map[id];
-    if (!it || !['text', 'select'].includes(it.kind)) die(`${id} is not an input id from the last \`ttw page\``);
-    guard();
-    try { oc(it.kind === 'select' ? 'select' : 'fill', it.sel, rest.join(' ')); }
-    catch (e) { die(`fill failed: ${String(e.stdout || e.message).slice(0, 400)}`); }
-    const d = digest(), s3 = state(); s3.shown = { ppid: process.ppid, fp: d.fp }; saveState(s3);
-    return console.log(d.text);
-  }
-
-  if (cmd === 'look') {
-    const file = join(SHOTS, `${RUN}-${Date.now()}.png`);
-    oc('screenshot', ...(args.includes('--annotate') ? ['--annotate'] : []), file);
-    const old = readdirSync(SHOTS).map(f => join(SHOTS, f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-    for (const f of old.slice(40)) unlinkSync(f);
-    return console.log(`Screenshot saved: ${file}\nView it with the Read tool.${args.includes('--annotate') ? ' Numbers on it are opencli refs: `opencli browser --session task click <N>`.' : ''}`);
-  }
-
-  if (cmd === 'note') {
-    const host = state().host;
-    const text = args.join(' ').trim();
-    if (!host) die('run `ttw page` first so I know which site this is');
-    if (!text || text.length > 1500) die('usage: ttw note "<up to 1500 chars>"');
-    writeFileSync(join(SITES, host + '.md'), text + '\n');
-    return console.log(`Saved notes for ${host}.`);
-  }
-
-  die('usage: ttw page | do <id>… [--finish] | fill <id> <text> | look [--annotate] | note <text>');
+// "r12", a CSS selector, or two numbers. Takes what it needs off the front of `list`.
+const num = s => /^-?\d+(\.\d+)?$/.test(s ?? '');
+function target(list) { if (num(list[0]) && num(list[1])) return { x: +list.shift(), y: +list.shift() }; const t = list.shift(); if (!t) die(`needs a target. ${cmd}: a ref like r12 (from \`ttw state\` or \`ttw find\`), a CSS selector, or x y from the last screenshot`); return { target: digestId(t) }; }
+const digestId = t => /^[ciaf]\d+$/.test(t) ? state().map[t]?.sel ?? t : t; // ids printed by `ttw page` work everywhere too
+const page = (text, what) => { // long output in slices the agent can continue from
+  const start = +(flags.start ?? 0), max = +(flags.max ?? 20000); let cut = text.slice(start, start + max); if (text.length > start + max) { const nl = cut.lastIndexOf('\n'); if (nl > max / 2) cut = cut.slice(0, nl); }
+  const end = start + cut.length; return cut + (end < text.length ? `\n… ${text.length - end} more characters: \`ttw ${what} --start ${end}\`${what === 'state' ? ', or `--from <ref>` for one part' : ''}` : '');
 };
-run().catch(e => die(String(e.stdout || e.message).slice(0, 600)));
+function saveShot(r) {
+  const file = join(SHOTS, `${RUN}-${Date.now()}.png`); writeFileSync(file, Buffer.from(r.data, 'base64'));
+  for (const f of readdirSync(SHOTS).map(f => join(SHOTS, f)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs).slice(60)) unlinkSync(f);
+  return file;
+}
+
+// ---- quiz/form digest (`page`, `do`)
+const DIGEST = readFileSync(join(ROOT, 'digest.js'), 'utf8');
+async function digest() {
+  const d = JSON.parse((await op('digest', { js: DIGEST })).value), s = state();
+  if (notes.length) { d.text = d.text.replace(/\n/, `\n${notes.join('\n')}\n`); notes = []; }
+  Object.assign(s, { map: d.map, fp: d.fp, host: d.host, cur: d.cur, total: d.total });
+  let head = ''; const file = join(SITES, d.host + '.md');
+  if (d.host && existsSync(file) && !s.notesShown.includes(d.host)) { head = `NOTES FROM EARLIER RUNS ON ${d.host}:\n${readFileSync(file, 'utf8').trim()}\n---\n`; s.notesShown.push(d.host); }
+  s.calls = (s.calls || 0) + 1; // one-time nudge: after a few digests on a site with no notes, remind the agent to save some
+  if (AGENT && d.host && !existsSync(file) && s.calls >= 2 && !(s.nudged || []).includes(d.host)) { (s.nudged ??= []).push(d.host); d.text += `\nREMINDER: no site notes for ${d.host} yet. Before your final message, save them: chain \`&& ttw note "…"\` onto your last command.`; }
+  saveState(s); return { ...d, text: head + d.text };
+}
+async function waitForChange(oldFp) {
+  for (let t = 0; t < 14; t++) { await sleep(t ? 600 : 150); try { const d = await digest(); if (d.fp !== oldFp) return d; } catch {} } // the page may be mid-navigation
+  const d = await digest(); return { ...d, text: 'WARNING: the page did not change after advancing.\n' + d.text };
+}
+const shown = fp => { const s = state(); s.shown = { ppid: process.ppid, fp }; saveState(s); };
+async function doIds() {
+  const finishOk = !!flags.finish, ids = args, s = state(), lastQ = st => st.total && st.cur && st.cur >= st.total;
+  // --finish (submit / advance past the last question) only works when the user's own task asked to submit.
+  if (finishOk && AGENT && process.env.TTW_ALLOW_FINISH !== '1') die('refused: --finish needs the user to have asked to submit/finish in their task. Stop and ask (Waiting for you).');
+  // One advance per Bash call: commands chained with && share one shell, so the same parent pid means "you haven't read the new page yet".
+  if (s.advancePpid === process.ppid) die('refused: you already advanced in this command and have not read the new question yet. Read the digest above, then answer it in a separate call.');
+  if (!ids.length) die('usage: ttw do <id>… [--finish]');
+  const radios = ids.filter(id => s.map[id]?.radio !== undefined), dup = radios.find((id, k) => radios.slice(k + 1).some(o => s.map[o].radio === s.map[id].radio)); // radios keep only the last click
+  if (dup) die(`refused: ${radios.filter(id => s.map[id].radio === s.map[dup].radio).join(' and ')} are radio buttons of one single-answer question: pick exactly one.`);
+  for (const id of ids) {
+    const it = s.map[id], last = `refused: this looks like the last question (${s.cur} of ${s.total}); advancing may submit. Stop here unless the user asked to submit.`;
+    if (id === 'next') { if (lastQ(s) && !finishOk) die(last); continue; }
+    if (!it) die(`unknown id ${id}: run \`ttw page\` first (ids change when the page changes)`);
+    if (it.kind === 'finish' && !finishOk) die(`refused: ${id} is a FINISH/submit button. Only use --finish if the user explicitly asked to submit.`);
+    if (it.kind === 'advance' && lastQ(s) && !finishOk) die(last);
+  }
+  let advanced = false;
+  for (const id of ids) {
+    let it = s.map[id];
+    if (id === 'next') { // resolve now: answering may have just revealed the button
+      let d, a; for (let i = 0; i < 4 && !a; i++) { if (i) await sleep(400); d = await digest(); a = Object.values(d.map).find(x => x.kind === 'advance'); }
+      if (!a) die('no ADVANCE button is visible yet.\n' + d.text);
+      if (lastQ(d) && !finishOk) die(`refused: this is the last question (${d.cur} of ${d.total}); stopping without advancing.\n` + d.text);
+      it = a; s.fp = d.fp;
+    }
+    try { await op(it.kind === 'native' ? 'check' : 'click', { target: it.sel, force: true }); }
+    catch (e) { die(`${id} failed: ${e.message}\nRun \`ttw page\` and retry.`); }
+    if (it.kind === 'advance' || it.kind === 'finish') advanced = true;
+  }
+  const out = advanced ? await waitForChange(s.fp) : await digest();
+  if (advanced) { const s2 = state(); s2.advancePpid = process.ppid; saveState(s2); }
+  shown(out.fp); say(out.text);
+}
+
+// ---- recorded workflows
+async function replay(name) {
+  const r = await http('GET', '/shortcuts'), s = (await r.json()).find(x => x.name === name); if (!s?.steps?.length) die(`no recorded workflow named ${name}`);
+  const set = Object.fromEntries(flags.set.map(x => { const i = x.indexOf('='); return [x.slice(0, i).trim().toLowerCase(), x.slice(i + 1)]; })), used = new Set();
+  for (const [i, st] of s.steps.entries()) {
+    const n = `${i + 1}/${s.steps.length}`, t = { css: st.css, role: st.role, name: st.name }, k = (st.name ?? '').toLowerCase(), text = k in set ? (used.add(k), set[k]) : st.text;
+    if (st.do === 'say') continue;
+    if (st.do === 'user') { say(`${n} STOPPED: here the user ${st.name}. Ask them to do that, then continue by hand from step ${i + 2}:\n${s.steps.slice(i + 1).map(x => `  ${x.do} ${x.role ?? ''} "${x.name ?? x.url ?? ''}" ${x.text ?? ''}`).join('\n')}`); process.exit(1); }
+    for (let go = 0; ; go++) {
+      try {
+        if (st.do === 'key') { await op('key', { keys: st.keys }); } else if (st.do === 'open') await op('open', { url: st.url }); else await op(st.do, { target: t, text });
+        break;
+      } catch (e) { // the page may still be rendering this step's element
+        if (go < 5 && /can't find|not visible|is covered|did not answer/.test(e.message)) { await sleep(700); continue; }
+        say(`${n} FAILED: ${st.do} ${st.role ?? ''} "${st.name ?? st.url ?? ''}": ${e.message}\nSteps before this one are done. Continue by hand from here; remaining:\n${s.steps.slice(i).map(x => `  ${x.do} ${x.role ?? ''} "${x.name ?? x.url ?? ''}" ${x.text ?? ''}`).join('\n')}`); flush(); process.exit(1);
+      }
+    }
+    say(`${n} ${st.do} ${st.role ?? ''} "${st.name ?? st.url ?? ''}"${text != null ? ` = "${text}"` : ''}`);
+  }
+  const unused = Object.keys(set).filter(k => !used.has(k)); if (unused.length) say(`WARNING: no step uses: ${unused.join(', ')}`);
+  const w = await op('where'); say(`Replayed all ${s.steps.length} steps. Now on ${w.url} "${w.title}". Check the page before reporting.`);
+}
+
+// ---- your own commands: start and follow a run from any shell
+async function follow(r) {
+  let buf = '', ok = false; const dec = new TextDecoder();
+  for await (const chunk of r.body) {
+    const parts = (buf += dec.decode(chunk, { stream: true })).split('\n\n'); buf = parts.pop();
+    for (const p of parts) {
+      const e = JSON.parse(p.replace(/^data: /, ''));
+      if (e.kind === 'run') say(`run ${e.id}`); else if (/^(step|q|say|text)$/.test(e.kind)) say(`  ${e.text}`); else if (e.kind === 'error' || e.error && e.kind === 'out') say(`  ✗ ${e.text}`);
+      else if (e.kind === 'ask') say(`ASKS: ${e.text}${e.options?.length ? ` [${e.options.join(' | ')}]` : ''}\n  ttw answer ${e.id} "<answer>"`);
+      else if (e.kind === 'done') { ok = !e.error; say(`\n${e.text ?? ''}\n(${e.subtype}, $${(e.cost ?? 0).toFixed(3)} est., ${e.turns} turns)`); }
+    }
+  }
+  process.exit(ok ? 0 : 1);
+}
+
+const DIR = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+const COMMANDS = {
+  async page() { const was = state().shown, d = await digest(); say(was?.ppid === process.ppid && was.fp === d.fp ? 'Same page as printed above (nothing changed since).' : d.text); }, // small models chain `ttw do … && ttw page`
+  do: doIds,
+  async state() { const r = await op('state', { only: flags.interactive, from: flags.from, all: flags.all }), w = await op('where'); say(`${w.url} "${w.title}"  scrolled ${r.view.y} of ${r.view.max}px\n${page(r.text, 'state')}`); },
+  async text() { say(page((await op('text', { from: flags.from })).text, 'text')); },
+  async find() { const l = (await op('find', { query: args.join(' ') })).lines; say(l.length ? l.join('\n') : 'nothing matches; try `ttw state --interactive`'); },
+  async look() { const r = await op('shot', { full: flags.full }), f = saveShot(r); say(`Screenshot saved: ${f} (${r.w}×${r.h})\nView it with the Read tool.${flags.full ? '' : ' Its pixel positions work as x y in click, hover, drag, scroll --at and zoom.'}`); },
+  async zoom() { if (args.length !== 4 || !args.every(num)) die('usage: ttw zoom x0 y0 x1 y1 (pixels of the last `ttw look`)'); const r = await op('shot', { region: args.map(Number) }); say(`Zoomed in: ${saveShot(r)} (${r.w}×${r.h})\nView it with the Read tool. Click with positions from \`ttw look\`, not from this image.`); },
+  async hold() { const t = target(args); done(await op('hold', { ...t, hold: Math.min(10, +(args[0] ?? 1)) * 1000 })); },
+  async hover() { done(await op('hover', target(args))); },
+  async type() { const t = args.length > 1 ? target(args) : {}; done(await op('type', { ...t, text: args.join(' ').replace(/\\n/g, '\n'), enter: flags.enter, slow: flags.slow, force: flags.force })); },
+  async key() { if (!args.length) die('usage: ttw key enter | cmd+a | down down enter'); done(await op('key', { keys: args, repeat: Math.min(100, +(flags.repeat ?? 1)) })); },
+  async fill() {
+    const id = args[0], quiz = /^i\d+$/.test(id) && state().map[id]; if (/^i\d+$/.test(id) && !quiz) die(`${id} is not an input id from the last \`ttw page\``);
+    const t = target(args), r = await op('fill', { ...t, text: args.join(' ') });
+    if (!quiz) return done(r); const d = await digest(); shown(d.fp); say(d.text);
+  },
+  async select() { const t = target(args); done(await op('select', { ...t, text: args.join(' ') })); },
+  async check() { for (const t of args.splice(0)) done(await op('check', { target: digestId(t) })); },
+  async uncheck() { for (const t of args.splice(0)) done(await op('uncheck', { target: digestId(t) })); },
+  async drag() { const from = target(args), to = target(args); done(await op('drag', { from, to })); },
+  async scroll() {
+    const d = DIR[args[0]]; if (!d) return done(await op('scroll', { target: args[0] }));
+    const px = +(args[1] ?? 700), at = flags.at ? target(flags.at.split(/[ ,]+/)) : {}; done(await op('scroll', { ...at, dx: d[0] * px, dy: d[1] * px }));
+  },
+  async upload() {
+    const t = args[0] === 'chooser' ? { target: args.shift() } : target(args); if (!args.length) die('usage: ttw upload <ref|chooser> <file…>');
+    // From your own shell any file goes: it is copied into the attachments folder first. Agents can only use what is already there.
+    const files = args.map(f => { f = resolve(f.replace(/^~(?=\/)/, homedir())); if (AGENT) return f; const c = join(FILES, `${randomBytes(3).toString('hex')}-${basename(f)}`); copyFileSync(f, c); return c; });
+    done(await op('upload', { ...t, files }));
+  },
+  async open() { let u = args[0] ?? ''; if (u && !/^[a-z][a-z+.-]*:/i.test(u)) u = 'https://' + u; done(await op('open', { url: u })); },
+  async tabs() { say((await op('tabs')).tabs.map(t => `${t.current ? '*' : ' '} ${t.id}  ${t.title ?? ''}  ${t.url}`).join('\n') || 'no tabs'); },
+  async tab() {
+    const [sub, x] = args; if (sub === 'new') return done(await op('tabnew', { url: x })); if (sub === 'use') return done(await op('tabuse', { id: +x, front: flags.front })); if (sub === 'close') return done(await op('tabclose', { id: x ? +x : undefined }));
+    die('usage: ttw tab new [url] | tab use <id> | tab close <id>');
+  },
+  async wait() {
+    const [k, v] = args, timeout = flags.timeout ? Math.min(300, +flags.timeout) * 1000 : undefined;
+    if (num(k)) { await sleep(Math.min(60, +k) * 1000); return say(`waited ${k}s`); }
+    if (!/^(text|selector|idle|download)$/.test(k)) die('usage: ttw wait <seconds> | text "…" | selector "…" | idle | download');
+    const r = await op('wait', { for: k, value: v, timeout: timeout ?? (k === 'download' ? 120000 : undefined) }); say(r.did); if (r.downloads) showDownloads(r.downloads);
+  },
+  async downloads() { showDownloads((await op('downloads')).downloads); },
+  async console() { const r = await op('console', { errors: flags.errors, pattern: flags.pattern, clear: flags.clear, limit: +(flags.limit ?? 50) }); say(r.list.map(m => `[${m.level}] ${m.text.slice(0, 500)}`).join('\n') || 'no console messages since this run took the tab (reload to see startup messages)'); },
+  async network() {
+    const r = await op('network', { id: flags.body, pattern: flags.pattern, failed: flags.failed, all: flags.all, clear: flags.clear, limit: +(flags.limit ?? 40) });
+    say(flags.body ? `${r.req.method} ${r.req.url} → ${r.req.status}\n${r.req.body ? `sent: ${r.req.body.slice(0, 2000)}\n` : ''}${r.body}` : r.list.map(q => `${q.id}  ${q.method} ${q.error ?? q.status ?? '…'} ${q.type} ${q.ms ?? '…'}ms ${q.url.slice(0, 200)}`).join('\n') || 'no requests since this run took the tab');
+  },
+  async eval() { const v = (await op('eval', { js: args.join(' ') })).value; say(page(typeof v === 'string' ? v : JSON.stringify(v, null, 1), 'eval')); },
+  async resize() { done(await op('resize', args[0] === 'off' ? { off: true } : { w: +args[0], h: +args[1], mobile: flags.mobile })); },
+  async tools() { const v = (await op('tools')).value; say(v?.length ? v.map(t => `${t.name}: ${t.description}\n  input: ${JSON.stringify(t.input)}`).join('\n') : 'this page offers no tools'); },
+  async tool() { let input; try { input = JSON.parse(args[1] ?? '{}'); } catch { die('the input must be JSON'); } const v = (await op('calltool', { name: args[0], input: JSON.stringify(input) })).value; say(typeof v === 'string' ? v : JSON.stringify(v, null, 1)); },
+  async dialog() { if (!/^(accept|dismiss)$/.test(args[0])) die('usage: ttw dialog accept|dismiss ["text"]  (run it before the click that opens the dialog)'); done(await op('dialog', { accept: args[0] === 'accept', text: args[1] })); },
+  async gif() {
+    if (args[0] === 'start') return done(await op('gifstart')); if (args[0] !== 'stop') die('usage: ttw gif start | ttw gif stop');
+    const r = await op('gifstop'), f = join(FILES, `${RUN}-${Date.now()}.gif`); writeFileSync(f, Buffer.from(r.data, 'base64')); say(`Saved ${r.frames} frames: ${f}`);
+  },
+  async replay() { await replay(args[0]); },
+  async note() {
+    const h = state().host || new URL((await op('where')).url).hostname, text = args.join(' ').trim();
+    if (!text || text.length > 1500) die('usage: ttw note "<up to 1500 chars>"'); writeFileSync(join(SITES, h + '.md'), text + '\n'); say(`Saved notes for ${h}.`);
+  },
+  async ask() { const r = await call('/ask', { run: RUN, text: args.join(' '), options: flags.options?.split('|').map(s => s.trim()).filter(Boolean) }); say(r.answer != null ? `The user answered: ${r.answer}` : 'No answer yet. End your message with `Waiting for you: <the question>` and stop.'); },
+  async plan() { if (!flags.sites) die('usage: ttw plan "<steps>" --sites a.com,b.com'); const r = await call('/plan', { run: RUN, text: args.join(' ').replace(/\\n/g, '\n'), sites: flags.sites.split(',').map(s => s.trim()).filter(Boolean) }); say(r.approved ? 'Approved. Go ahead.' : `Not approved${r.answer ? `: ${r.answer}` : ''}. Change the plan and ask again, or stop.`); if (!r.approved) process.exit(1); },
+  async run() { const r = await http('POST', '/task', { task: args.join(' '), model: flags.model, permission: flags.mode, effort: flags.effort, maxBudgetUsd: flags.budget && +flags.budget, startUrl: flags.url, search: !!flags.search, newTab: true, source: 'cli' }); if (!r.ok) die((await r.json()).error); await follow(r); },
+  async runs() { say((await (await http('GET', '/runs')).json()).map(r => `${r.id}  ${r.status}  ${r.title}`).join('\n') || 'no runs'); },
+  async stop() { await call('/stop', { run: args[0] }); say('stopped'); },
+  async answer() { await call('/answer', { id: args[0], answer: args.slice(1).join(' ') }); say('sent'); },
+  async close() { await op('end', { close: true }); say('closed'); },
+};
+for (const k of ['click', 'dblclick', 'tripleclick', 'rclick', 'mclick']) COMMANDS[k] = async () => done(await op(k, { ...target(args), mods: flags.mods, force: flags.force }));
+for (const k of ['back', 'forward', 'reload']) COMMANDS[k] = async () => { const r = await op(k); say(`now on ${r.url} "${r.title}"`); };
+function showDownloads(l) {
+  say(l.map(d => { if (d.state !== 'complete') return `${basename(d.file)}: ${d.error ?? d.state}`;
+    const c = join(FILES, `${RUN}-${basename(d.file)}`); try { if (d.bytes < 5e7) { copyFileSync(d.file, c); return `${basename(d.file)}: saved in Downloads; you can Read or upload this copy: ${c}`; } } catch {} return `${d.file} (${d.bytes} bytes)`; }).join('\n') || 'no downloads in this run');
+}
+
+const OWNER = ['run', 'runs', 'stop', 'answer', 'close'];
+if (!COMMANDS[cmd] || AGENT && OWNER.includes(cmd)) die(cmd && cmd !== 'help' ? `unknown command: ${cmd}\n${HELP}` : HELP);
+try { await COMMANDS[cmd](); flush(); process.exitCode ??= 0; } catch (e) { say(`✗ ${e.message}`); flush(); process.exitCode = 1; }

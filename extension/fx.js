@@ -17,7 +17,7 @@
       font: 700 14px system-ui, sans-serif; background: #fff2; }
     .pill button:hover { background: #ff2a6d; }
     .shield { position: fixed; inset: 0; pointer-events: auto; cursor: not-allowed; }
-    .shield.lifted { pointer-events: none; }
+    .shield.lifted, .shield[hidden] { pointer-events: none; }
     .feed { position: fixed; display: flex; flex-direction: column; gap: 10px; pointer-events: none; }
     .feed.tr { top: 16px; right: 16px; } .feed.tl { top: 16px; left: 16px; }
     .feed.br { bottom: 64px; right: 16px; } .feed.bl { bottom: 64px; left: 16px; }
@@ -61,19 +61,16 @@
   }
   const setCorner = c => { if (feed) feed.className = 'feed ' + (['tr', 'tl', 'br', 'bl'].includes(c) ? c : 'tr'); };
 
-  // The shield blocks the user's mouse while driving. ttw fires `ttw-act` before each action to lift it briefly,
-  // so the agent's real (CDP) clicks reach the page.
+  // The shield blocks the user's mouse while driving. The engine lifts it around each of its own actions, so its real
+  // clicks reach the page. Tabs driven through OpenCLI (lab mode) get no shield: nothing there could lift it, and every
+  // click would hit the shield and degrade to an untrusted script click.
   let shield, liftTimer;
-  document.addEventListener('ttw-act', () => {
-    if (!shield) return;
-    shield.classList.add('lifted');
-    clearTimeout(liftTimer);
-    liftTimer = setTimeout(() => shield.classList.remove('lifted'), 3000);
-  });
-  function set(v) {
+  const lift = up => { if (!shield) return; clearTimeout(liftTimer); shield.classList.toggle('lifted', up); if (up) liftTimer = setTimeout(() => lift(false), 20000); };
+  function set(v, noShield) {
     on = !!v;
     if (on && !host) mount();
     if (host) host.style.display = on ? '' : 'none';
+    if (shield) shield.hidden = !!noShield;
   }
 
   const kind = el => {
@@ -129,7 +126,13 @@
 
   window.__ttwFx = set;
   if (globalThis.chrome?.runtime?.id) {
-    chrome.runtime.sendMessage('ttw:hello', driving => set(driving)); // re-arm after navigation mid-run
-    chrome.runtime.onMessage.addListener(m => { if (m?.ttw) set(m.ttw === 'on'); });
+    chrome.runtime.sendMessage('ttw:hello', d => d && set(d.on, d.noShield)); // re-arm after navigation mid-run
+    chrome.runtime.onMessage.addListener((m, _, reply) => {
+      if (!m?.ttw) return;
+      if (m.ttw === 'lift' || m.ttw === 'drop') lift(m.ttw === 'lift');
+      else if (m.ttw === 'hide' || m.ttw === 'show') { if (host) host.style.visibility = m.ttw === 'hide' ? 'hidden' : ''; }
+      else set(m.ttw === 'on', m.noShield);
+      reply(true);
+    });
   }
 })();

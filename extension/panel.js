@@ -1,7 +1,12 @@
 const RUNNER = 'http://127.0.0.1:19826';
 const $ = id => document.getElementById(id);
 const auth = () => ({ authorization: `Bearer ${$('token').value.trim()}` });
-let running = false, stopping = false; // stopping: Stop was pressed during this run
+const api = async (method, path, body) => {
+  const r = await fetch(RUNNER + path, { method, headers: { ...auth(), 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+  const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error ?? r.status); return j;
+};
+// Runs live in the runner. A conversation with a runId has one going; closing the panel only stops watching it.
+const anyRunning = () => Object.values(convos).some(c => c.runId);
 
 // Conversations: each keeps its claude session id, so follow-ups resume with full memory instead of re-exploring.
 let convos = {}, current = null;
@@ -9,18 +14,18 @@ const save = () => chrome.storage.local.set({ convos, current });
 const cur = () => convos[current];
 
 // Model / effort / search / budget are saved per conversation; a new one starts with the current values.
-const readSettings = () => ({ model: $('model').value, effort: $('effort').value, search: $('search').checked, lab: $('lab').checked, localVision: $('localVision').checked, planMode: $('planMode').checked, useVision: $('useVision').checked, writingOnly: $('writingOnly').checked, budget: $('budget').value });
+const readSettings = () => ({ model: $('model').value, effort: $('effort').value, search: $('search').checked, lab: $('lab').checked, localVision: $('localVision').checked, planMode: $('planMode').checked, useVision: $('useVision').checked, writingOnly: $('writingOnly').checked, permission: $('permission').value, budget: $('budget').value });
 function applySettings(st) {
   if (!st) return;
   $('model').value = st.model; $('effort').value = st.effort; $('search').checked = !!st.search; $('lab').checked = !!st.lab; $('localVision').checked = !!st.localVision; $('planMode').checked = !!st.planMode; $('writingOnly').checked = !!st.writingOnly;
   applyProvider();
   $('useVision').checked = st.useVision !== false; // defaults ON, unlike the others -- undefined (older saved settings) must stay ON, not OFF
-  $('budget').value = st.budget;
+  $('budget').value = st.budget; $('permission').value = st.permission ?? 'auto';
 }
 function saveSettings() {
   if (!cur()) return;
   cur().settings = readSettings();
-  chrome.storage.local.set({ model: $('model').value, budget: $('budget').value, search: $('search').checked, lab: $('lab').checked, localVision: $('localVision').checked, planMode: $('planMode').checked, useVision: $('useVision').checked, writingOnly: $('writingOnly').checked }); // defaults for new conversations
+  chrome.storage.local.set({ model: $('model').value, budget: $('budget').value, search: $('search').checked, lab: $('lab').checked, localVision: $('localVision').checked, planMode: $('planMode').checked, useVision: $('useVision').checked, writingOnly: $('writingOnly').checked, permission: $('permission').value }); // defaults for new conversations
   save();
 }
 
@@ -29,7 +34,7 @@ function newConvo() {
   convos[id] = { id, title: 'New conversation', sessionId: null, log: [], updated: Date.now(), settings: readSettings() };
   current = id;
   const ids = Object.keys(convos).sort((a, b) => convos[b].updated - convos[a].updated);
-  for (const old of ids.slice(30)) delete convos[old];
+  for (const old of ids.slice(40)) if (!convos[old].runId) delete convos[old];
   save(); render();
 }
 
@@ -37,14 +42,14 @@ function render(keepScroll = false) {
   const stay = keepScroll && !atBottom(), top = $('log').scrollTop;
   applySettings(cur().settings);
   $('convo').replaceChildren(...Object.values(convos).sort((a, b) => b.updated - a.updated).map(c =>
-    Object.assign(document.createElement('option'), { value: c.id, textContent: c.title, selected: c.id === current })));
+    Object.assign(document.createElement('option'), { value: c.id, textContent: (c.runId ? '● ' : '') + c.title, selected: c.id === current })));
   $('log').replaceChildren();
-  for (const [text, cls] of cur().log) addLine(text, cls);
+  for (const [text, cls, x] of cur().log) addLine(text, cls, x);
   if (!cur().log.length) addLine('Type a task below. Follow-ups in this conversation keep its memory.', 'empty');
   if (stay) { $('log').scrollTop = top; $('jump').hidden = false; } else toBottom();
-  $('go').textContent = cur().sessionId ? 'Continue' : 'Go';
+  $('go').textContent = cur().runId ? 'Queue' : cur().sessionId ? 'Continue' : 'Go'; $('stop').disabled = !cur().runId;
   if (!$('stats').hidden) loadStats(); // after a run finishes or the conversation changes
-  for (const id of ['convo', 'new', 'del']) $(id).disabled = running;
+  $('del').disabled = !!cur().runId;
 }
 
 // Minimal, safe markdown -> HTML for the message-like log lines (Claude's own answers, not
@@ -64,25 +69,36 @@ const mdToHtml = text => text.split('\n').map(line => {
   const bullet = line.match(/^(\s*)[-*]\s+(.*)$/);
   return bullet ? `${bullet[1]}• ${mdInline(bullet[2])}` : mdInline(line);
 }).join('\n');
-const MD_CLASSES = new Set(['say', 'result', 'result wait', 'vision', 'q']);
+const MD_CLASSES = new Set(['say', 'result', 'result wait', 'vision', 'q', 'ask']);
 
 // Follow new lines only while the user is at the bottom; otherwise offer a "↓ Latest" button.
 const atBottom = () => { const l = $('log'); return l.scrollHeight - l.scrollTop - l.clientHeight < 40; };
 const toBottom = () => { $('log').scrollTop = $('log').scrollHeight; $('jump').hidden = true; };
-function addLine(text, cls = '') {
+function addLine(text, cls = '', x) {
   const follow = atBottom();
   const d = document.createElement('div');
   d.className = cls;
   if (MD_CLASSES.has(cls)) d.innerHTML = mdToHtml(text); else d.textContent = text;
+  if (cls === 'ask') askCard(d, x);
   $('log').append(d);
   if (follow) toBottom(); else $('jump').hidden = false;
   return d;
 }
 
-function log(convo, text, cls = '') {
-  convo.log.push([text, cls]);
+// A question from a run: buttons for its options, a box for anything else, or the answer once there is one.
+function askCard(d, x) {
+  const acts = document.createElement('div'); acts.className = 'acts'; d.append(acts);
+  if (x.closed) { acts.textContent = x.answer != null ? `→ ${x.answer}` : 'no answer in time'; return; }
+  const send = async answer => { if (!answer) return; try { await api('POST', '/answer', { id: x.id, answer }); } catch (e) { acts.textContent = '✗ ' + e.message; } };
+  for (const o of x.options ?? []) acts.append(Object.assign(document.createElement('button'), { textContent: o, onclick: () => send(o) }));
+  const i = Object.assign(document.createElement('input'), { type: 'text', placeholder: x.options?.length ? 'or type an answer' : 'your answer' });
+  i.onkeydown = e => { if (e.key === 'Enter') send(i.value.trim()); }; acts.append(i);
+}
+
+function log(convo, text, cls = '', x) {
+  convo.log.push(x ? [text, cls, x] : [text, cls]);
   if (convo.log.length > 400) convo.log.splice(0, convo.log.length - 400);
-  if (convo.id === current) addLine(text, cls);
+  if (convo.id === current) addLine(text, cls, x);
 }
 
 async function health() {
@@ -90,22 +106,25 @@ async function health() {
     const r = await fetch(`${RUNNER}/health`, { headers: auth() });
     const h = await r.json();
     $('dot').className = r.ok && h.ok ? 'ok' : 'bad';
-    $('dot').title = r.ok ? `${h.claude}\n${h.opencli}` : h.error;
+    $('dot').title = r.ok ? `${h.claude || 'claude CLI not found'}\n${h.browser ? 'browser engine connected' : 'browser engine not connected yet (give it a few seconds)'}` : h.error;
     if (h.vision) { $('visionUrl').placeholder = h.vision.url + ' (default)'; $('visionModel').placeholder = h.vision.model + ' (default)'; }
   } catch { $('dot').className = 'bad'; $('dot').title = 'runner not reachable: run `node setup.mjs` once (autostart), or `node runner/runner.mjs`'; }
 }
 
 const show = {
+  run: (e, c) => { c.runId = e.id; if (c.id === current) render(true); },
+  ask: (e, c) => log(c, e.text, 'ask', { id: e.id, options: e.options }),
+  answered: (e, c) => { const l = c.log.find(l => l[2]?.id === e.id); if (l) Object.assign(l[2], { closed: true, answer: e.answer }); if (c.id === current) render(true); },
   session: (e, c) => { c.sessionId = e.id; },
   start: (e, c) => log(c, `● ${e.text}`, 'step'),
   text: (e, c) => log(c, e.text, 'say'),
   q: (e, c) => log(c, e.text, 'q'),
   step: (e, c) => log(c, e.text, 'step'),
   think: (e, c) => log(c, '💭 ' + e.text, 'think'),
-  tool: (e, c) => log(c, '▶ ' + e.text.replaceAll('opencli browser --session task ', ''), 'tool'),
+  tool: (e, c) => log(c, '▶ ' + e.text, 'tool'),
   out: (e, c) => log(c, '  ↳ ' + e.text, e.error ? 'err' : 'out'),
   vision: (e, c) => log(c, '👁 ' + e.text, 'vision'),
-  error: (e, c) => { if (!stopping) log(c, '✗ ' + e.text, 'err'); }, // after Stop it's only the killed agent's stderr
+  error: (e, c) => { if (!c.stopping) log(c, '✗ ' + e.text, 'err'); }, // after Stop it's only the killed agent's stderr
   done: (e, c) => {
     // The final assistant message becomes the result card (it already arrived as a text line).
     const cls = /Waiting for you:/i.test(e.text ?? '') ? 'result wait' : 'result';
@@ -118,7 +137,7 @@ const show = {
     // On the local model this is still claude's API-equivalent estimate: what the run would have cost on Claude.
     const price = `$${run.toFixed(3)} est.` + (prev ? ` (conversation $${total.toFixed(3)})` : '');
     const words = e.words != null ? `, ${e.words}${e.limit ? `/${e.limit}` : ''} words` : ''; // writing mode's code check
-    if (stopping) log(c, `■ stopped by request — ${price}, ${e.turns} turns`, 'step');
+    if (c.stopping) log(c, `■ stopped by request — ${price}, ${e.turns} turns`, 'step');
     else log(c, `${e.error ? '✗' : '✓'} ${e.subtype === 'success' ? 'done' : e.subtype} — ${price}, ${e.turns} turns${words}`, e.error ? 'err' : 'done');
     if (c.id === current) render(true);
   },
@@ -154,66 +173,75 @@ async function prepareLab() {
   return { instructionsUrl: instructions.url, vmTabId: vm.id };
 }
 
+let attachments = []; // [{ file, label, text? }] for the next message (panel-tools.js fills it)
 async function go() {
-  const task = $('task').value.trim();
-  if (!task || running) return;
-  const c = cur();
-  const writing = $('writingOnly').checked; // text only: no tab, no overlay, no lab
-  const lab = !writing && $('lab').checked;
-  let tab, labInfo;
-  if (lab) {
-    try { labInfo = await prepareLab(); }
-    catch (err) { log(c, '✗ ' + err.message, 'err'); return; }
-    tab = { id: labInfo.vmTabId, url: labInfo.instructionsUrl };
-  } else if (!writing) {
-    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab) await chrome.tabs.update(tab.id, { active: true }); // opencli binds the active tab
-  }
-  running = true; stopping = false; $('go').disabled = true; render();
-  if (!c.sessionId) c.title = task.slice(0, 60);
-  c.updated = Date.now();
-  log(c, task, 'task');
-  $('task').value = '';
-  if (tab) await fx(tab.id, true);
-  const planMode = lab && $('planMode').checked;
+  const typed = $('task').value.trim(), c = cur(); if (!typed) return;
+  $('task').value = ''; $('task').dispatchEvent(new Event('input'));
+  if (c.runId) { (c.queue ??= []).push(typed); log(c, `queued: ${typed}`, 'step'); return save(); } // sent as soon as this run ends
+  const att = attachments; attachments = []; window.drawChips?.();
+  await start(c, typed, att);
+}
+async function start(c, typed, att = []) {
+  const st = c.id === current ? readSettings() : c.settings, writing = st.writingOnly, lab = !writing && st.lab; // writing: text only, no tab
+  let tab, labTab = null;
+  c.stopping = false; if (!c.sessionId && !c.log.length) c.title = typed.slice(0, 60);
+  c.updated = Date.now(); log(c, typed + att.map(a => `\n📎 ${a.label}`).join(''), 'task');
   try {
-    const r = await fetch(`${RUNNER}${planMode ? '/lab/plan' : '/task'}`, {
+    if (lab) { const i = await prepareLab(); labTab = i.vmTabId; tab = { url: i.instructionsUrl }; chrome.runtime.sendMessage({ lab: labTab }); }
+    else if (!writing) [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (writing && att.some(a => a.file)) log(c, 'Writing only has no tools, so attached files are not read. Untick it to use them.', 'err');
+    const { client } = await chrome.storage.session.get('client');
+    const r = await fetch(`${RUNNER}${lab && st.planMode ? '/lab/plan' : '/task'}`, {
       method: 'POST', headers: { ...auth(), 'content-type': 'application/json' },
-      body: JSON.stringify({ task, tabUrl: tab?.url, provider: $('provider').value, model: $('model').value, maxBudgetUsd: Number($('budget').value), sessionId: c.sessionId, effort: $('effort').value, search: $('search').checked, lab, writing, localVision: $('localVision').checked, useVision: $('useVision').checked, ...visionBody() }),
+      body: JSON.stringify({ task: [typed, ...att.map(a => a.text).filter(Boolean)].join('\n\n'), attachments: att.map(a => a.file).filter(Boolean), convo: c.id, client, tabId: tab?.id, tabUrl: tab?.url, provider: $('provider').value, model: st.model, maxBudgetUsd: Number(st.budget), sessionId: c.sessionId,
+        effort: st.effort, search: st.search, permission: st.permission, lab, writing, localVision: st.localVision, useVision: st.useVision, ...visionBody() }),
     });
     if (!r.ok) throw new Error((await r.json()).error);
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    let buf = '';
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const parts = (buf += value).split('\n\n'); buf = parts.pop();
-      for (const p of parts) if (p.startsWith('data: ')) { const e = JSON.parse(p.slice(6)); show[e.kind]?.(e, c); }
-      save();
-    }
-  } catch (err) { log(c, '✗ ' + err.message, 'err'); }
-  if (tab) await fx(tab.id, false);
-  running = false; $('go').disabled = false;
-  save(); render();
+    c.seq = 0; await watch(c, r);
+  } catch (err) { log(c, '✗ ' + err.message, 'err'); save(); }
+  if (labTab != null) chrome.runtime.sendMessage({ lab: null });
 }
-
-// Aura + click cards in the driven tab (extension/fx.js). Injected here too for tabs opened before the extension loaded.
-async function fx(tabId, on) {
-  if (on) await chrome.storage.local.set({ drivingTab: tabId });
-  else await chrome.storage.local.remove('drivingTab');
-  if (on) await chrome.scripting.executeScript({ target: { tabId }, files: ['fx.js'] }).catch(() => {});
-  await chrome.tabs.sendMessage(tabId, { ttw: on ? 'on' : 'off' }).catch(() => {});
+// Shows a run's events as they come. If the stream breaks while the run goes on, picks it up where it left off.
+async function watch(c, r) {
+  await navigator.locks.request('run-' + (c.runId ?? c.id), async () => { // one panel at a time writes this conversation
+    for (let tries = 0; ;) {
+      let ended = false;
+      try {
+        r ??= await fetch(`${RUNNER}/runs/${c.runId}/events?from=${c.seq ?? 0}`, { headers: auth() });
+        if (r.status === 404) { log(c, '✗ the runner restarted, so this run ended', 'err'); break; }
+        const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read(); if (done) break; tries = 0;
+          const parts = (buf += value).split('\n\n'); buf = parts.pop();
+          for (const p of parts) if (p.startsWith('data: ')) { const e = JSON.parse(p.slice(6)); if (e.seq < (c.seq ?? 0)) continue; c.seq = e.seq + 1; show[e.kind]?.(e, c); if (e.kind === 'end') ended = true; }
+          save();
+        }
+      } catch {}
+      if (ended || !c.runId) break; r = null;
+      if (++tries > 20) { log(c, '✗ lost the connection to the runner', 'err'); break; } await sleep(1500);
+    }
+  });
+  c.runId = null; c.seq = 0; save(); if (convos[c.id] && c.id === current) render(true);
+  const next = !c.stopping && c.queue?.shift(); if (next) start(c, next);
+}
+// Runs started elsewhere (a schedule, `ttw run`) get a conversation of their own here.
+async function adoptRuns() {
+  const { adopted = [] } = await chrome.storage.local.get('adopted'); let list; try { list = await api('GET', '/runs'); } catch { return; }
+  for (const r of list.reverse()) {
+    if (r.convo || adopted.includes(r.id)) continue; adopted.push(r.id);
+    const c = convos[r.id] = { id: r.id, title: r.title, sessionId: null, log: [], updated: r.startedAt, runId: r.id, seq: 0, settings: { ...readSettings(), ...r.settings } };
+    log(c, r.title, 'task'); watch(c); await chrome.storage.local.set({ adopted: adopted.slice(-200) }); save(); render(true);
+  }
 }
 
 async function stop() {
-  stopping = true;
-  try { await fetch(`${RUNNER}/stop`, { method: 'POST', headers: auth() }); log(cur(), '■ stop sent', 'step'); }
-  catch (err) { log(cur(), '✗ ' + err.message, 'err'); }
+  const c = cur(); if (!c.runId) return; c.stopping = true; c.queue = [];
+  try { await api('POST', '/stop', { run: c.runId }); log(c, '■ stop sent', 'step'); } catch (err) { log(c, '✗ ' + err.message, 'err'); }
 }
 
 let effortByModel = {};
 const showEffort = () => { $('effort').value = effortByModel[$('model').value] || 'low'; };
-chrome.storage.local.get(['token', 'model', 'budget', 'convos', 'current', 'search', 'lab', 'localVision', 'planMode', 'useVision', 'writingOnly', 'effortByModel'], s => {
+chrome.storage.local.get(['token', 'model', 'budget', 'convos', 'current', 'search', 'lab', 'localVision', 'planMode', 'useVision', 'writingOnly', 'effortByModel', 'permission'], s => {
   if (s.token) $('token').value = s.token;
   if (s.model) $('model').value = s.model;
   if (s.budget) $('budget').value = s.budget;
@@ -224,12 +252,14 @@ chrome.storage.local.get(['token', 'model', 'budget', 'convos', 'current', 'sear
   $('planMode').checked = !!s.planMode;
   $('writingOnly').checked = !!s.writingOnly;
   $('useVision').checked = s.useVision !== false; // defaults ON (see applySettings)
+  $('permission').value = s.permission ?? 'auto';
   effortByModel = s.effortByModel || {};
   showEffort();
   convos = s.convos ?? {};
   current = convos[s.current] ? s.current : null;
   if (!current) newConvo(); else render();
-  health();
+  for (const c of Object.values(convos)) if (c.runId) watch(c); // still going from before the panel closed
+  health(); adoptRuns(); setInterval(adoptRuns, 10000);
 });
 $('token').addEventListener('change', () => { chrome.storage.local.set({ token: $('token').value }); health(); });
 $('convo').onchange = () => { current = $('convo').value; save(); render(); };
@@ -240,8 +270,6 @@ $('del').onclick = () => {
   current = Object.values(convos).sort((a, b) => b.updated - a.updated)[0]?.id;
   if (!current) newConvo(); else { save(); render(); }
 };
-chrome.runtime.connect({ name: 'panel' }); // background turns effects off if the panel closes mid-run
-chrome.runtime.onMessage.addListener(m => { if (m === 'ttw:stop' && running) stop(); }); // × on the page's driving pill
 async function loadStats() {
   try {
     const s = await (await fetch(`${RUNNER}/stats?session=${cur().sessionId ?? ''}`, { headers: auth() })).json();
@@ -289,7 +317,7 @@ chrome.storage.local.get(['fxCorner', 'details'], s => {
 // Switching model within a conversation picks that model's last effort.
 $('model').onchange = () => { showEffort(); applyProvider(); saveSettings(); };
 $('effort').onchange = () => { effortByModel[$('model').value] = $('effort').value; chrome.storage.local.set({ effortByModel }); saveSettings(); };
-$('useVision').onchange = saveSettings;
+$('useVision').onchange = $('permission').onchange = saveSettings;
 $('search').onchange = saveSettings;
 $('writingOnly').onchange = saveSettings;
 $('lab').onchange = saveSettings;
@@ -308,12 +336,12 @@ $('log').addEventListener('scroll', () => { if (atBottom()) $('jump').hidden = t
 $('go').onclick = go;
 $('stop').onclick = stop;
 $('task').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) go(); });
-setInterval(() => running || health(), 30000);
+setInterval(health, 15000);
 
 // Dev auto-reload: panel-only edits reload just this panel; anything else reloads the whole extension.
 setInterval(async () => {
   const { devSnapshot: snap } = await chrome.storage.local.get('devSnapshot');
-  if (running || !snap) return;
+  if (anyRunning() || $('task').value || !snap) return; // reloading would lose the draft
   const now = {};
   for (const f in snap) now[f] = await (await fetch(f, { cache: 'no-store' })).text();
   const changed = Object.keys(snap).filter(f => now[f] !== snap[f]);

@@ -4,7 +4,7 @@
 
 # Take the Wheel
 
-**Type a task. Claude drives your real, logged-in Chrome tab.**
+**Type a task. An agent drives your real, logged-in Chrome tabs, with a browser engine you own.**
 
 [![guard tests](https://github.com/vladbondarenko97/take-the-wheel/actions/workflows/test.yml/badge.svg)](https://github.com/vladbondarenko97/take-the-wheel/actions/workflows/test.yml)
 ![Claude Code](https://img.shields.io/badge/Claude_Code-Haiku_%C2%B7_Sonnet_%C2%B7_Opus-D97757)
@@ -16,7 +16,7 @@
 
 </div>
 
-Take the Wheel is a Chrome side panel that turns plain-English requests into real browser work: filling forms, comparing listings, working through multi-page flows. It uses the tab you are already signed in to, so there are no API integrations to build, no credentials to hand over, and no headless browser to babysit. When the agent hits a login, a CAPTCHA, or a decision only you can make, it stops and hands control back.
+Take the Wheel is a self-hosted alternative to Claude in Chrome: a Chrome side panel that turns plain-English requests into real browser work: filling forms, comparing listings, working through multi-page flows. It uses the tab you are already signed in to, so there are no API integrations to build, no credentials to hand over, and no headless browser to babysit. When the agent hits a login, a CAPTCHA, or a decision only you can make, it stops and hands control back.
 
 ## Why it matters
 
@@ -31,18 +31,52 @@ Take the Wheel is a Chrome side panel that turns plain-English requests into rea
 
 ```mermaid
 flowchart TB
-  P["🧭 Side panel<br/>you type a task"] -->|"task · live progress"| R["⚙️ runner.mjs<br/>local only · token · budget cap"]
-  R -->|spawns| C["🤖 claude -p<br/>Haiku · Sonnet · Opus"]
+  P["🧭 Side panel · ⏰ schedule · ttw run"] -->|task| R["⚙️ runner.mjs<br/>local only · owns the runs · approvals"]
+  R -->|spawns| C["🤖 claude -p<br/>Haiku · Sonnet · Opus · local Gemma"]
   C -->|"every Bash / Read call"| G{"🛡️ guard.mjs<br/>PreToolUse hook"}
-  G -->|allowed| O["opencli browser --session task …<br/>ttw …"]
+  G -->|allowed| T["ttw …"]
   G -.->|blocked, with the reason| C
-  O -->|"trusted CDP clicks & keys"| X["🌐 Your logged-in Chrome tab"]
+  T --> B{"🚦 browser.mjs<br/>denylist · per-site OK · plan · upload folders"}
+  B -->|long poll| E["🧩 extension/engine.js<br/>chrome.debugger"]
+  E -->|"trusted clicks & keys, tab in front or not"| X["🌐 Your logged-in Chrome tabs"]
 ```
 
-1. You type a task in the side panel. The local **runner** starts `claude -p` with a purpose-built system prompt, Bash as its only tool, a turn limit and a dollar cap.
-2. Claude plans and issues [OpenCLI](https://github.com/jackwener/opencli) commands that click and type into your tab through the Chrome DevTools Protocol, the same trusted input a person produces.
-3. **Every command goes through the guard first.** Anything outside the run's browser session is refused before it executes.
-4. Progress streams back to the panel live. The result arrives as a card, with each run's cost.
+1. You type a task. The local **runner** starts `claude -p` with a purpose-built system prompt, Bash as its only tool, a turn limit and a dollar cap.
+2. The agent works through one command, **`ttw`**: read the page, click, type, open tabs, upload, wait, debug. The runner checks each command against your policy and hands it to the extension.
+3. The **engine** ([`extension/engine.js`](extension/engine.js)) carries it out through the Chrome DevTools Protocol, as real (trusted) input. Focus emulation makes a background tab behave as if it were in front, so you can keep working while it runs.
+4. Progress streams to the panel. The run belongs to the runner, so you can close the panel, come back, and find it where it is.
+
+No part of the browser side depends on a third-party extension, a remote feature flag or a hosted URL check. Only lab mode still uses [OpenCLI](https://github.com/jackwener/opencli).
+
+## What it can do
+
+| | |
+|---|---|
+| **See** | Page outline with stable refs, through iframes (cross-origin too) and closed shadow roots; article text as markdown; word search for elements; screenshots, full page, zoom |
+| **Act** | Click, double, triple, right, middle, hold, hover, modifiers; type, fill, keys and shortcuts; dropdowns, checkboxes; drag (HTML5 and pointer); scroll any pane; by ref, selector or screenshot position |
+| **Files** | Upload to inputs, drop zones and file pickers; read what the run downloaded. Only files you attached or the run made |
+| **Tabs** | Several per run, grouped; popups join automatically; up to 5 runs at once; drag a tab into the group to share it |
+| **Dialogs** | Captured so they can't freeze the tab. Confirms are cancelled unless the agent armed an answer |
+| **Debug** | Console, network with response bodies, page scripts, responsive/mobile rendering for one tab |
+| **Site tools** | Lists and calls the functions a page offers to agents (WebMCP) |
+| **Permission** | Act without asking · ask once per site · plan first. The agent can also ask a question mid-run and wait for your answer, in the panel or a notification |
+| **Reuse** | `/shortcuts`; record a workflow by doing it (with spoken notes) and replay it with no model cost; save a conversation as a prompt |
+| **Schedule** | Once, hourly, daily, weekdays, weekly, monthly, annually, in a background tab, with a notification |
+| **Input** | Attach, paste or drop files; point at an element or drag a box on the page; dictation; right-click menu; ⌘⇧Y opens the panel |
+| **Show** | GIF of what it did, with click markers |
+
+**Not included**, compared with Claude in Chrome: Google Meet notes, the embedded Cowork view, organization policies and its account features. Its `find` uses a model; ours matches words (free and instant, but it won't guess at synonyms it doesn't know).
+
+### From your own shell, or from Claude Code
+
+`setup.mjs` puts `ttw` on your PATH. Outside a run it drives a background tab of its own:
+
+```bash
+ttw open news.ycombinator.com && ttw state      # look around
+ttw click r14 && ttw text                       # act, read
+ttw close
+ttw run "find the cheapest 1 oz gold eagle on eBay" --model sonnet   # or hand a whole task to an agent
+```
 
 ## 🔒 Case study: the allowlist that wasn't
 
@@ -94,7 +128,7 @@ export function check(tool, input, cfg) {
 - **Live, across models** ([`test/guard-e2e.mjs`](test/guard-e2e.mjs)): real tasks through the runner on Haiku, Haiku with a resumed session, Sonnet and Opus. Every tool call must match the guard's verdict, and each run must actually attempt a blocked command and get an authorized one through.
 - **Why the guard can't rely on the model:** Haiku tried the forbidden commands when asked. Opus sometimes refused even when told it was an authorized test. The guard gives the same answer either way.
 
-**Known limits.** `eval` runs JavaScript in the page; that is how the agent reads pages, so script that navigates or reads page data isn't caught. Clicking through to a denylisted site isn't caught either. Both stay inside the bound tab. Next steps: an extension-side navigation watch, and an OS sandbox around the agent process.
+**Since then.** Agents no longer get OpenCLI at all, only `ttw`, so its other subcommands can't be reached from a normal run. The engine also checks the tab's address right before each command, so clicking through to a denylisted site is now caught too. **Known limits:** `ttw eval` runs JavaScript in the page, so a script can still read that page's data or navigate it. An OS sandbox around the agent process is the next step.
 
 ## Results
 
@@ -113,17 +147,17 @@ All figures are Claude Code's per-run cost estimates, from runs on 2026-09-30.
 
 ## Get started
 
-**Requirements:** Chrome, Node ≥ 20, and a [Claude Code](https://claude.com/claude-code) login (`claude` works in a terminal).
+**Requirements:** Chrome 125+, Node ≥ 20, and a [Claude Code](https://claude.com/claude-code) login (`claude` works in a terminal).
 
-1. `npm i -g @jackwener/opencli`
-2. Install the **OpenCLI** extension from the [Chrome Web Store](https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk). `opencli doctor` should show no `[MISSING]` or `[FAIL]` lines.
-3. `chrome://extensions` → Developer mode → **Load unpacked** → select `extension/`.
-4. `node setup.mjs`. It installs the optional AWS Bedrock SDK, then installs the runner as a login item (macOS LaunchAgent or Windows scheduled task) that restarts if it crashes and logs to `~/.take-the-wheel/runner.log`. On other systems, run `node runner/runner.mjs` yourself. On macOS it also installs `com.takethewheel.deploy`, which runs [`scripts/mac-cd.sh`](scripts/mac-cd.sh) every minute: once GitHub's `CI` passes a new `main`, it fast-forwards a clean checkout and restarts the runner (never mid-run). It logs to `~/.take-the-wheel/deploy.log`.
-5. Paste the token from `runner/.token` into the side panel. The dot turns green when the runner, OpenCLI and Claude are all OK.
+1. `chrome://extensions` → Developer mode → **Load unpacked** → select `extension/`.
+2. `node setup.mjs`. It installs the optional AWS Bedrock SDK, links the `ttw` command, and installs the runner as a login item (macOS LaunchAgent or Windows scheduled task) that restarts if it crashes and logs to `~/.take-the-wheel/runner.log`. On other systems, run `node runner/runner.mjs` yourself. On macOS it also installs `com.takethewheel.deploy`, which runs [`scripts/mac-cd.sh`](scripts/mac-cd.sh) every minute: once GitHub's `CI` passes a new `main`, it fast-forwards a clean checkout, restarts the runner and reloads the extension (never mid-run). It logs to `~/.take-the-wheel/deploy.log`.
+3. Paste the token from `runner/.token` into the side panel. The dot turns green when the runner, the browser engine and Claude are all OK.
+
+Lab mode only: `node setup.mjs --lab` installs OpenCLI, and its extension comes from the [Chrome Web Store](https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk).
 
 ## Using it
 
-Open the tab you want driven, click the Take the Wheel icon, type the task, and press **Go** (or ⌘↩). Keep the panel open while it runs: closing it stops the task. **Stop** interrupts Claude and releases the tab. Chrome's "started debugging this browser" bar is the "Claude is driving" indicator.
+Open the tab you want driven, click the Take the Wheel icon, type the task, and press **Go** (or ⌘↩). You can close the panel or switch tabs while it runs. **Stop** (or × on the page, or ⌥⇧X) ends the run and releases the tab. Chrome shows a "started debugging this browser" bar meanwhile; pressing Cancel there stops the run too. A message sent during a run is queued and goes out when it ends.
 
 - **Conversations.** ＋ starts one, the dropdown switches, 🗑 deletes. Typing in an existing conversation resumes the same Claude session (the button says **Continue**), so it remembers everything instead of re-exploring. Start a new one for unrelated tasks, because every follow-up re-reads the whole history.
 - **Handoffs.** Say "pause", "wait" or "stop at…" and it stops there. It also stops on logins, CAPTCHAs and questions only you can answer, ending with an amber **Waiting for you** card. Do your part, then reply ("done, continue").
@@ -136,7 +170,6 @@ Open the tab you want driven, click the Take the Wheel icon, type the task, and 
 - `ttw page`: a digest of any page. It finds the question, the choices (native radios and checkboxes, ARIA widgets, answer buttons, clickable cards), inputs, images, **advance** buttons (Next/Continue/Start), **finish** buttons (Submit/See Results), and progress. The logic lives in `runner/digest.js`.
 - `ttw do c2 a1` answers, advances, waits for the next question and prints its digest in one call. `ttw do c2 next` handles pages that reveal Next only after an answer. It refuses finish buttons, and advancing past the last question, unless given `--finish`.
 - `ttw look`: a screenshot the agent views with Read. Used only when a question depends on an image, once per distinct image.
-- The page's `alert`/`confirm`/`prompt` are captured before every action so they can't freeze the tab. Confirms are cancelled, never accepted.
 - `ttw note`: per-site notes in `~/.take-the-wheel/sites/<host>.md`, shown to the agent on later runs.
 
 </details>
@@ -144,12 +177,12 @@ Open the tab you want driven, click the Take the Wheel icon, type the task, and 
 <details>
 <summary><b>How cost stays low</b></summary>
 
-- A short replacement system prompt (`runner/agent-prompt.md`) with an OpenCLI cheat sheet replaces Claude Code's default prompt.
+- A short replacement system prompt (`runner/agent-prompt.md`) with a `ttw` cheat sheet replaces Claude Code's default prompt.
 - No MCP connectors or skills are loaded in agent runs, so there's no per-turn token overhead from them.
 - Read all, think once, act all: one snapshot, then every answer applied in one `&&`-chained call.
-- Text first. Screenshots (`ttw look`, or `screenshot` saved into `~/.take-the-wheel/shots`) are used only when the page is visual.
+- Text first. Screenshots (`ttw look`, `ttw zoom`) are used only when the page is visual.
 - Search tasks go straight to filtered search URLs, and detail pages get targeted reads instead of full snapshots.
-- `--effort low` by default, `--max-turns 60`, and a per-run `--max-budget-usd` (default $0.50).
+- `--effort low` by default, `--max-turns 100`, and a per-run `--max-budget-usd` (default $0.50).
 
 </details>
 
@@ -158,9 +191,10 @@ Open the tab you want driven, click the Take the Wheel icon, type the task, and 
 
 - **The guard** ([`runner/guard.mjs`](runner/guard.mjs)) is the hard boundary on what the agent can run; see the case study above.
 - **Local only.** The runner listens on `127.0.0.1`, requires the bearer token in `runner/.token`, and rejects requests with a non-extension `Origin`.
-- **Denylist.** [`runner/denylist.json`](runner/denylist.json) covers banking, email, payment and exchange sites. Tasks can't start there, and the guard blocks `open` to them mid-task.
-- **Handoffs.** The agent stops on logins, CAPTCHAs, payments, irreversible steps you didn't ask for, and graded or proctored exams.
-- **One task at a time.**
+- **Denylist.** [`runner/denylist.json`](runner/denylist.json) covers banking, email, payment and exchange sites. Tasks can't start there, the guard blocks opening them mid-task, and the engine refuses to read or act on them however the tab got there.
+- **Your policy, not the model's.** Per-site approval, plan approval and upload folders are enforced in [`runner/browser.mjs`](runner/browser.mjs), outside the agent's reach.
+- **Page text is data.** The prompt says so, and [`test/guard-e2e.mjs`](test/guard-e2e.mjs) checks it with a page that plants instructions.
+- **Handoffs.** The agent stops on logins and CAPTCHAs, and asks before paying, sending, posting, deleting or anything irreversible you didn't ask for.
 
 Keep it off graded coursework and exams: they usually prohibit AI help.
 
@@ -195,10 +229,13 @@ The 📊 button in the panel shows success rate, median tool latency, average co
 <summary><b>Tests</b></summary>
 
 ```bash
-node --test test/*.test.mjs       # guard, telemetry and Bedrock suites (also run in CI on every push)
-node test/guard-e2e.mjs           # live, through the runner, across models; ~$0.30, uses your active tab
-python3 -m http.server 8000       # then open test/fx-demo.html (effects) or test/quiz.html (sample quiz)
+npm test                          # guard, site policy, schedules, telemetry and Bedrock suites (also run in CI on every push)
+node test/engine-e2e.mjs          # 79 checks of every browser command in a throwaway Chromium; free
+node test/panel-e2e.mjs           # the real side panel with live Haiku runs: approvals, reattach, recording, schedules; ~$0.15
+node test/guard-e2e.mjs           # live, across models: blocked commands and planted instructions; ~$0.30
 ```
+
+The browser tests never touch your own Chrome. They need Chromium or Chrome for Testing (`CHROME=<path>`, or one installed by Playwright).
 
 For `test/quiz.html`, try: *"Answer every question on this quiz, fill name Ada Lovelace, country Romania, tick the confirmation and submit."* A good run is ≤ 6 turns and ≤ $0.10 on Haiku.
 
@@ -206,4 +243,4 @@ For `test/quiz.html`, try: *"Answer every question on this quiz, fill name Ada L
 
 ## Roadmap
 
-Esc-to-stop from the page · navigation guard in the extension · OS sandbox for the agent process · trusted wheel scrolling · per-key typing mode · recipe capture for repeat sites
+OS sandbox for the agent process · screenshots inside recorded workflows · network capture inside cross-origin frames

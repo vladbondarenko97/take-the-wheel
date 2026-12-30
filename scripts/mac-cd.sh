@@ -3,7 +3,7 @@
 # origin/main has commits this checkout lacks and GitHub Actions' CI passed them, fast-forward and reload what changed.
 # Same shape as ~/dev/infra/deploy.sh (docs.vlad.yt projects/cicd-new-project.md, section B).
 #   runner/, package*.json -> restart com.takethewheel.runner (npm ci first if package*.json changed)
-#   extension/             -> notify: reload it in chrome://extensions (Chrome won't let a script do it)
+#   extension/             -> the runner tells the extension to reload itself; if it isn't connected, notify to do it by hand
 # Never touches a checkout with local edits or unpushed commits, and never restarts the runner mid-run.
 # CI status comes from the public GitHub API, so no `gh` login is needed. Optional NTFY_TOPIC in ~/.take-the-wheel/env.
 set -u
@@ -43,6 +43,9 @@ grep -qE '^package(-lock)?\.json$' <<< "$changed" && { npm ci --no-audit --no-fu
 if grep -qE '^(runner/|package(-lock)?\.json$)' <<< "$changed"; then
   launchctl kickstart -k "gui/$(id -u)/com.takethewheel.runner" && done_+=("runner restarted")
 fi
-grep -q '^extension/' <<< "$changed" && done_+=("reload the extension in chrome://extensions")
+if grep -q '^extension/' <<< "$changed"; then
+  ok=; for _ in 1 2 3 4 5 6; do sleep 5; curl -s -m 8 -X POST -H "Authorization: Bearer $TOKEN" localhost:19826/extension/reload | grep -q '^ *{}' && { ok=1; break; }; done   # the runner may have just restarted
+  [ -n "$ok" ] && done_+=("extension reloaded") || done_+=("reload the extension in chrome://extensions")
+fi
 note "deployed ${main:0:7}" "$(git log -1 --format=%s HEAD)${done_:+ — $(IFS=';'; echo "${done_[*]}")}"
 echo "deployed $main" > "$STATE"

@@ -1,0 +1,66 @@
+// Real-browser test of the engine: node test/engine-e2e.mjs [--keep]   (no model calls, no cost, never touches your own Chrome)
+// Runs ttw commands against test/fixtures with the driven tab in the background the whole time.
+import { cpSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { ok, ttw, api, U, FIX, TMP, finish } from './harness.mjs';
+
+const out = async () => JSON.parse(await ttw('eval', 'JSON.stringify(document.getElementById("out").textContent)'));
+const act = async (name, cmd, re) => { const r = await ttw(...cmd); const o = await out(); ok(name, `${o}   [${r}]`, re); return r; };
+const ref = async q => (await ttw('find', q)).match(/\[(r\d+(?:@\d+)?)\]/)?.[1];
+ok('open', await ttw('open', `${U}/engine.html`), /opened .*engine\.html "engine fixture"/);
+ok('the tab is in the background, yet the page believes it is in front', await ttw('eval', 'document.visibilityState + document.hasFocus()'), /visibletrue/);
+await new Promise(r => setTimeout(r, 800));
+const st = await ttw('state');
+ok('state: controls with refs', st, /button "Save draft" \[r\d+\]/); ok('state: closed shadow root', st, /button "Shadow button" \[r\d+\]/);
+ok('state: cross-origin frame', st, /button "Frame button" \[r\d+@\d+\]/); ok('state: nested frame', st, /button "Inner button" \[r\d+@\d+\]/);
+ok('state: password value is not shown', st, /^(?![\s\S]*hunter2)[\s\S]*"Password" \[r\d+\] = "\(hidden\)"/); ok('state: hidden checkbox behind its label', st, /checkbox "I agree to the terms" \[r\d+\]/);
+ok('state: display:contents and re-shown children', st, /^(?![\s\S]*invisible words)[\s\S]*Boxless words[\s\S]*button "In a boxless section"[\s\S]*button "Shown again"/); ok('text: same', (await ttw('text')).replace(/\s+/g, ' '), /^(?!.*invisible words).*Boxless words/);
+await act('click is trusted', ['click', await ref('save draft')], /^plain true 1/);
+await act('click through a closed shadow root', ['click', await ref('shadow button')], /^shadow ok/);
+await act('right click', ['rclick', '#ctx'], /^context menu/); await act('double click', ['dblclick', '#ctx'], /^double/);
+await act('press and hold', ['hold', '#hold', '1'], /^held true/); await act('modifier click', ['click', '#mod', '--mods', 'shift'], /^shift true/); await act('hover', ['hover', '#hov'], /^hovered/);
+await act('type and Enter', ['type', await ref('search box'), 'gold eagle', '--enter'], /^searched gold eagle/);
+await act('select-all and replace by keyboard', ['key', 'cmd+a', 'x', 'enter'], /^searched x/);
+await ttw('fill', '#email', 'ada@example.com'); ok('fill reaches page listeners', await ttw('eval', 'email.dataset.seen'), /^ada@example\.com$/);
+await ttw('fill', '#rich', 'new words'); ok('fill rich text', await ttw('eval', 'rich.innerText'), /^new words$/);
+await act('select', ['select', '#country', 'Romania'], /^country ro/);
+await ttw('check', '#tos'); ok('check a hidden checkbox', await ttw('eval', 'tos.checked'), /true/); await ttw('uncheck', '#tos'); ok('uncheck', await ttw('eval', 'tos.checked'), /false/);
+ok('confirm is reported', await act('confirm is cancelled by default', ['click', await ref('delete')], /^confirm false/), /NOTE: PAGE DIALOG confirm \(cancelled\): Really delete\?/);
+await ttw('dialog', 'accept'); await act('confirm accepted when armed', ['click', await ref('delete')], /^confirm true/);
+await ttw('dialog', 'accept', 'Ada'); await act('prompt answered', ['click', await ref('prompt')], /^prompt Ada/); await act('alert does not freeze the tab', ['click', await ref('alert')], /^alerted/);
+ok('covered element is refused, naming what covers it', await ttw('click', '#under'), /covered by div#cover "Cookie wall"/); await act('--force', ['click', '#under', '--force'], /^under clicked/);
+await ttw('click', await ref('load more')); ok('wait text', await ttw('wait', 'text', 'Arrived late'), /found text/); ok('wait gives up', await ttw('wait', 'text', 'never', '--timeout', '1'), /✗ waited 1s/);
+await act('native drag and drop', ['drag', '#card', '#zone'], /^dropped card-7/);
+const file = join(TMP, 'cv.txt'); writeFileSync(file, 'hello');
+await act('upload to an input', ['upload', '#file', file], /^file cv\.txt hello/); await act('upload to a drop zone', ['upload', '#zone', file], /^dropped cv\.txt/);
+ok('file picker is intercepted', await ttw('click', await ref('choose photo')), /NOTE:.*file picker/); await act('upload into the picker', ['upload', 'chooser', file], /^picker cv\.txt/);
+const look = await ttw('look'), shot = look.match(/saved: (\S+\.png)/)?.[1]; ok('screenshot', look, /\((\d+)×(\d+)\)/);
+const png = readFileSync(shot), sw = png.readUInt32BE(16); ok('screenshot size is what it says', `(${sw}×${png.readUInt32BE(20)}) ${look}`, /^\((\d+×\d+)\)[\s\S]*\(\1\)/);
+const k = sw / Number(await ttw('eval', 'innerWidth')); await ttw('scroll', '#cv');
+await ttw('look'); const r = JSON.parse(await ttw('eval', 'JSON.stringify(cv.getBoundingClientRect())')); await act('click by screenshot position', ['click', Math.round((r.x + 50) * k), Math.round((r.y + 30) * k)], /^canvas (49|50|51),(29|30|31)/);
+ok('zoom', await ttw('zoom', Math.round(r.x * k), Math.round(r.y * k), Math.round((r.x + 200) * k), Math.round((r.y + 60) * k)), /Zoomed in: \S+png/);
+const v = JSON.parse(await ttw('eval', 'JSON.stringify(vol.getBoundingClientRect())')); await ttw('drag', Math.round((v.x + 8) * k), Math.round((v.y + 8) * k), Math.round((v.x + 192) * k), Math.round((v.y + 8) * k)); ok('drag a slider', await ttw('eval', 'vol.value'), /^(9\d|100)$/);
+const sp = await ttw('scroll', 'down', '300', '--at', '#pane'); ok('scroll an inner pane', `${await ttw('eval', 'pane.scrollTop')} ${sp}`, /^[123]\d\d /); ok('scroll the page', await ttw('scroll', 'down', '400'), /now at \d+ of \d+px/);
+ok('click in a cross-origin frame', await ttw('click', await ref('frame button')), /clicked button/); ok('… trusted', await ttw('state', '--interactive'), /"frame true"/);
+await ttw('click', await ref('inner button')); ok('click two frames deep', await ttw('state', '--interactive'), /"inner true"/);
+ok('type in a frame', await ttw('type', await ref('card note'), 'hey'), /typed/); ok('… value', await ttw('state', '--interactive'), /"Card note" \[r\d+@\d+\] = "hey"/);
+await ttw('click', await ref('log and fetch')); await ttw('wait', '0.5'); ok('console', await ttw('console', '--errors', '--pattern', 'boom'), /\[error\] boom 42/);
+const net = await ttw('network', '--pattern', 'api=1'); ok('network', net, /GET 200 Fetch \d+ms .*data\.csv\?api=1/); ok('network body', await ttw('network', '--body', net.split(' ')[0]), /a,b\n1,2/);
+ok('site tools', await ttw('tools'), /add: Adds numbers/); ok('eval: top-level await and promises', await ttw('eval', 'const z = await Promise.resolve(4); z') + await ttw('eval', 'Promise.resolve(5)'), /^45$/); ok('call a site tool', await ttw('tool', 'add', '{"a":2,"b":3}'), /^5$/);
+await ttw('resize', 390, 700, '--mobile'); ok('resize', await ttw('eval', 'document.documentElement.clientWidth'), /^390$/); await ttw('resize', 'off'); ok('resize off', await ttw('eval', 'innerWidth > 390'), /true/);
+await ttw('gif', 'start'); await ttw('click', '#plain'); await ttw('fill', '#email', 'x'); const gif = await ttw('gif', 'stop'); ok('gif', gif, /Saved 2 frames: \S+gif/); const gb = readFileSync(gif.match(/: (\S+gif)/)[1]); ok('gif is a valid file', gb.subarray(0, 6) + gb.at(-1), /^GIF89a59$/);
+if (process.argv.includes('--keep')) writeFileSync('/tmp/ttw-e2e.gif', gb), writeFileSync('/tmp/ttw-e2e.png', png);
+ok('download', await ttw('click', '#dl'), /NOTE: A download started/); ok('wait download', await ttw('wait', 'download'), /data.*\.csv: saved/);
+const nt = await ttw('click', '#blank'); ok('a new tab joins the run', nt, /NOTE: A new tab opened: tab \d+/); const id = nt.match(/tab (\d+)/)?.[1];
+await ttw('tab', 'use', id); ok('text as markdown', await ttw('text'), /# Second page\s+Read \[the first\]\(http.*engine\.html\)\./); ok('tabs', await ttw('tabs'), /engine fixture[\s\S]*\* \d+ {2}Page two/);
+ok('close a tab', await ttw('tab', 'close', id), /closed/); ok('falls back to the remaining tab', await ttw('click', '#nav'), /→ .*two\.html "Page two"/); ok('back', await ttw('back'), /engine\.html/); ok('forward', await ttw('forward'), /two\.html/);
+ok('stale ref is explained', await ttw('click', 'r999'), /r999 is gone/); ok('file: is refused', await ttw('open', 'file:///etc/hosts'), /only http\(s\)/); ok('denylisted site is refused', await ttw('open', 'https://chase.com'), /denylisted site: chase\.com/);
+ok('unreachable site', await ttw('open', 'http://127.0.0.1:9/'), /✗/);
+// The quiz/form layer on the sample quiz page.
+cpSync(join(import.meta.dirname, 'quiz.html'), join(FIX, 'quiz.tmp.html')); await ttw('open', `${U}/quiz.tmp.html`); const q = await ttw('page'); ok('page digest', q, /CHOICES[\s\S]*c1/);
+ok('do selects', await ttw('do', 'c1'), /c1 \*/); if (/FINISH (f\d+)/.test(q)) ok('do refuses submit without --finish', await ttw('do', q.match(/FINISH (f\d+)/)[1]), /refused/); rmSync(join(FIX, 'quiz.tmp.html'));
+// Recorded workflow: replay, with a changed value, and a step whose element moved.
+await api('/shortcuts', { name: 'flow', prompt: 'x', steps: [{ do: 'open', url: `${U}/engine.html` }, { do: 'fill', css: '#email', role: 'textbox', name: 'Email', text: 'old' }, { do: 'click', css: '#gone', role: 'button', name: 'Save draft' }] });
+ok('replay', await ttw('replay', 'flow', '--set', 'email=new@x.io'), /Replayed all 3 steps/); ok('… used the new value and found the moved button', await ttw('eval', 'email.value + out.textContent + document.getElementById("out").textContent'), /new@x\.io.*plain true/);
+ok('close', await ttw('close'), /closed/);
+finish();

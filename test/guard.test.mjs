@@ -5,7 +5,8 @@ import { check, guardArgs, fixCommand } from '../runner/guard.mjs';
 
 const DENY = ['chase.com', 'mail.google.com'];
 // The same allowlists runner.mjs builds: normal task, lab task, lab plan step.
-const cfgOf = allowed => JSON.parse(guardArgs(allowed, { shots: '/x/shots', denySites: DENY }).env.TTW_GUARD);
+const cfgOf = allowed => JSON.parse(guardArgs(allowed, { shots: '/x/shots', files: '/x/files', denySites: DENY }).env.TTW_GUARD);
+// (TASK keeps an opencli session too, so the opencli rules lab mode relies on stay covered by the cases below.)
 const TASK = cfgOf(['Bash(opencli browser --session task *)', 'Bash(ttw *)', 'Read(//x/shots/**)', 'WebSearch']);
 const LAB = cfgOf(['Bash(opencli browser --session task *)', 'Bash(ttw *)', 'Bash(opencli browser --session instructions *)', 'Bash(opencli browser --session vm *)', 'Bash(labctl *)']);
 const PLAN = cfgOf(['Bash(opencli browser --session instructions *)', 'Bash(labctl vm look *)']);
@@ -113,4 +114,19 @@ test('`opencli … ttw …` is rewritten to the ttw command it means', () => {
   assert.equal(fixCommand('opencli browser --session task bind && opencli browser --session task ttw page'), 'opencli browser --session task bind && ttw page');
   assert.equal(fixCommand('opencli browser --session task click 3'), 'opencli browser --session task click 3');
   assert.equal(fixCommand('ttw note "opencli browser --session task ttw is wrong"'), 'ttw note "opencli browser --session task ttw is wrong"');
+});
+
+test('ttw: browser commands run, the user\'s own commands and bad URLs do not', () => {
+  const RUN = cfgOf(['Bash(ttw *)', 'Read(//x/shots/**)', 'Read(//x/files/**)']);
+  for (const c of ['ttw state && ttw click r12', 'ttw open https://example.com/a?b=1', 'ttw open example.com', 'ttw tab new https://example.com', 'ttw type r3 "a | b; c" --enter',
+    `ttw tool search '{"q":"x (y)"}'`, 'ttw eval "document.title"', 'ttw ask "Buy it?" --options "Yes|No"', 'ttw upload r4 /x/files/a.pdf'])
+    assert.equal(bash(RUN, c), null, c);
+  for (const c of ['ttw run "do more"', 'ttw answer abc Approve', 'ttw stop', 'ttw runs', 'ttw state && ttw answer abc Approve', "ttw 'answer' abc Approve", 'ttw open file:///etc/hosts', 'ttw open javascript:alert(1)', 'ttw open chrome://settings',
+    'ttw open https://chase.com', 'ttw open secure.chase.com/login', 'ttw tab new https://mail.google.com', 'opencli browser --session task state', 'TTW_RUN_ID=x ttw state', 'ttw state | head'])
+    assert.notEqual(bash(RUN, c), null, c);
+  assert.equal(check('Read', { file_path: '/x/files/a.pdf' }, RUN), null);
+  assert.notEqual(check('Read', { file_path: '/x/files/../.token' }, RUN), null);
+  const LOCAL = JSON.parse(guardArgs(['Bash(ttw *)'], { shots: '/x/shots', denySites: DENY, ttwActs: true }).env.TTW_GUARD);
+  for (const c of ['ttw page', 'ttw do c1 a1', 'ttw fill i1 x', 'ttw state', 'ttw open https://example.com']) assert.equal(bash(LOCAL, c), null, c);
+  for (const c of ['ttw click r3', 'ttw state && ttw key enter', 'ttw eval "x"']) assert.match(bash(LOCAL, c), /disabled for this model/, c);
 });

@@ -10,7 +10,7 @@ import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-export const EVENTS = process.env.TTW_EVENTS || join(homedir(), '.take-the-wheel', 'events.jsonl'); // override for tests
+export const EVENTS = process.env.TTW_EVENTS || join(process.env.TTW_HOME || join(homedir(), '.take-the-wheel'), 'events.jsonl'); // override for tests
 const OTLP = process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT;
 const OTLP_HEADERS = Object.fromEntries((process.env.OTEL_EXPORTER_OTLP_HEADERS || '').split(',').filter(Boolean).map(h => h.split('=').map(s => s.trim())));
 const OTLP_BASE = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.replace(/\/$/, '');

@@ -1,0 +1,2 @@
+<!doctype html><title>frame</title><body style="margin:10px"><button id="fb" onclick="this.textContent = 'frame ' + event.isTrusted">Frame button</button> <input aria-label="Card note" id="fi">
+<iframe width="250" height="80" id="inner"></iframe><script>inner.src = `http://127.0.0.1:${location.port}/inner.html`;</script>

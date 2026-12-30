@@ -97,6 +97,24 @@
   .toggles:has(#useVision:not(:checked)) label:has(#localVision) { display: none; }
   .toggles input[type=checkbox] { accent-color: var(--accent); margin: 0; }
   .controls-row { flex-wrap: wrap; }
+  .icon { font-size: 14px; line-height: 1; padding: 6px 8px; }
+  .icon.on { background: var(--danger-tint); border-color: var(--danger); }
+  .drawer { padding: 10px; background: var(--bg-alt); border-bottom: 1px solid var(--border); max-height: 55vh; overflow-y: auto; }
+  .drawer h2 { font-size: 13px; margin: 0 0 8px; } .drawer .hint { font-size: 11.5px; color: var(--text-dim); margin: 0 0 8px; }
+  .item { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; margin-bottom: 6px; }
+  .item b { font-weight: 600; } .item small { display: block; color: var(--text-dim); overflow-wrap: anywhere; max-height: 4.4em; overflow: hidden; }
+  .item .acts { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; } .item .acts button, .drawer form button { padding: 3px 9px; font-size: 12px; }
+  .drawer form { display: grid; gap: 6px; margin-top: 10px; } .drawer form textarea { height: 76px; } .drawer form .two { display: flex; gap: 6px; } .drawer form .two > * { flex: 1; min-width: 0; }
+  .drawer input:not([type=checkbox]) { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 9px; }
+  .primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  #chips { display: flex; flex-wrap: wrap; gap: 5px; } #chips:not(:empty) { padding-bottom: 7px; }
+  .chip { display: flex; align-items: center; gap: 5px; background: var(--accent-tint); color: var(--accent-text); border-radius: 99px; padding: 3px 4px 3px 10px; font-size: 12px; max-width: 100%; }
+  .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .chip button { border: 0; background: none; padding: 0 6px; color: inherit; }
+  #slash { border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 6px; overflow: hidden; box-shadow: var(--shadow); } #slash button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #slash button.sel { background: var(--accent-tint); }
+  #log .ask { font: 13px -apple-system, system-ui, sans-serif; background: color-mix(in srgb, #ffcc00 12%, var(--bg)); border: 1px solid color-mix(in srgb, #ffcc00 45%, var(--border)); border-radius: var(--radius); padding: 10px 12px; margin: 8px 0; }
+  #log .ask .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; border: 0; padding: 0; } #log .ask input { flex: 1; min-width: 110px; }
+  #recbar { background: var(--danger-tint); border-bottom: 1px solid var(--border); font-size: 12.5px; } #recbar span { flex: 1; }
+  .drop textarea { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint); }
 </style>
 <div class="row top brand">
   <svg viewBox="0 0 128 128" aria-hidden="true">
@@ -121,6 +139,8 @@
   <span class="name">Take the Wheel</span>
   <span class="spacer"></span>
   <span id="dot" title="runner health"></span>
+  <button id="shortsBtn" class="icon" title="Shortcuts and recorded workflows" aria-label="Shortcuts">⚡</button>
+  <button id="schedBtn" class="icon" title="Scheduled tasks" aria-label="Scheduled tasks">⏰</button>
   <button id="statsBtn" title="analytics">📊</button>
   <button id="gear" title="settings">⚙</button>
 </div>
@@ -134,6 +154,7 @@
     <option value="br">Bottom right</option><option value="bl">Bottom left</option>
   </select>
   <label><input id="details" type="checkbox"> Show command details</label>
+  <span id="allowed" style="flex-basis: 100%"></span>
 </div>
 <div class="row top settings-panel" id="providerSettings" hidden>
   Model provider:
@@ -162,6 +183,21 @@
   </div>
   <div class="stats-note" id="sNote"></div>
 </div>
+<div class="drawer" id="shorts" hidden>
+  <h2>Shortcuts</h2><p class="hint">Type / in the task box to use one. A recorded workflow replays your own steps without model cost, and the agent takes over if a step no longer fits.</p>
+  <div id="shortsList"></div>
+  <div class="acts" style="display:flex;gap:6px;flex-wrap:wrap"><button id="recStart">⏺ Record a workflow</button><button id="saveConvo">Save this conversation</button></div>
+  <form id="shortsForm"><input type="hidden" id="shId"><input id="shName" placeholder="name, e.g. morning-check" aria-label="Shortcut name" required><input id="shUrl" placeholder="start at https://… (optional)" aria-label="Start URL"><textarea id="shPrompt" placeholder="What should the agent do?" aria-label="Prompt" required></textarea><div class="two"><button class="primary">Save shortcut</button><button type="reset">Clear</button></div></form>
+</div>
+<div class="drawer" id="sched" hidden>
+  <h2>Scheduled tasks</h2><p class="hint">Runs in a background tab with the model, effort, budget and permission mode chosen below at the time you save. If the Mac was asleep, a missed task runs once when it wakes.</p>
+  <div id="schedList"></div>
+  <form id="schedForm"><input type="hidden" id="scId"><input id="scTitle" placeholder="Title" aria-label="Title"><textarea id="scTask" placeholder="Task, or /shortcut" aria-label="Task" required></textarea><input id="scUrl" placeholder="start at https://… (optional)" aria-label="Start URL">
+    <div class="two"><input id="scWhen" type="datetime-local" aria-label="First run" required><select id="scRepeat" aria-label="Repeat"><option value="once">Once</option><option value="hourly">Hourly</option><option value="daily">Daily</option><option value="weekdays">Weekdays</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="annually">Annually</option></select></div>
+    <div class="two"><button class="primary">Save schedule</button><button type="button" id="scFromConvo">From this conversation</button><button type="reset">Clear</button></div></form>
+  <div id="toolMsg" class="hint" style="margin-top:8px"></div>
+</div>
+<div class="row" id="recbar" hidden><span id="recText">Recording</span><button id="recMic" title="Say what you're doing while you record">🎤 Narrate</button><button id="recStop" class="primary">Finish</button><button id="recCancel">Discard</button></div>
 <div class="row top">
   <select id="convo" title="conversations"></select>
   <button id="new" title="new conversation">＋</button>
@@ -170,10 +206,13 @@
 <div id="log"></div>
 <button id="jump" hidden>↓ Latest</button>
 <div class="composer">
+  <div id="slash" hidden></div>
+  <div id="chips"></div>
   <textarea id="task" placeholder="e.g. go to ebay.com and find the cheapest Buy It Now 1 oz gold eagle"></textarea>
   <div class="row controls-row" style="padding: 8px 0 0">
     <select id="model"><option value="haiku">Haiku</option><option value="sonnet">Sonnet</option><option value="opus">Opus</option><option value="local" title="The local oMLX model (the vision model field, default Gemma 4 12B) runs the agent: free, slower, no web search">Gemma 12B (local)</option></select>
     <select id="effort" title="reasoning effort (remembered per model)"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
+    <select id="permission" title="When the agent may act without asking you"><option value="auto">Act without asking</option><option value="ask">Ask per site</option><option value="plan">Plan first</option></select>
     <span class="spacer" style="flex: 0 0 4px"></span>
     <div class="toggles">
       <label title="On: can take screenshots (ttw look / Read) when text alone isn't enough, e.g. a question about an image. Off: text only (state/extract/find) -- no screenshots at all, so it can't fall back to reading prices/listings visually instead of as text."><input id="useVision" type="checkbox" checked> Use vision</label>
@@ -181,12 +220,16 @@
       <label title="Text only: write the answer/report/essay here. Never touches the browser (no tab, no overlay, no tools). A word limit in the task (e.g. &quot;under 300 words&quot;) is checked in code, with one automatic revision if it's over."><input id="writingOnly" type="checkbox"> Writing only</label>
       <label title="Drive a canvas-based VM lab console across two tabs: the lab's instructions tab and the VM console's own 'Open in New Window' popout. Open both before pressing Go."><input id="lab" type="checkbox"> Lab mode</label>
       <label title="Lab mode only: every VM screenshot/verification goes through your local oMLX vision model instead of Claude's own (much pricier) vision. The Read tool is unavailable in this mode, so it can't fall back."><input id="localVision" type="checkbox"> Local vision</label>
-      <label title="Lab mode only: Claude plans a section once (cheap), then a deterministic script executes it at zero further LLM cost, checking its own work with local vision. Falls back to the normal full agent automatically if a check fails."><input id="planMode" type="checkbox"> Plan mode</label>
+      <label title="Lab mode only: Claude plans a section once (cheap), then a deterministic script executes it at zero further LLM cost, checking its own work with local vision. Falls back to the normal full agent automatically if a check fails."><input id="planMode" type="checkbox"> Lab plan</label>
     </div>
   </div>
   <div class="row" style="padding: 8px 0 0">
+    <button id="attach" class="icon" title="Attach files (or paste, or drop them here)" aria-label="Attach files">📎</button><input id="fileIn" type="file" multiple hidden>
+    <button id="pick" class="icon" title="Point at something: click an element or drag a box on the page" aria-label="Point at something on the page">🎯</button>
+    <button id="mic" class="icon" title="Dictate (Chrome sends the audio to Google's speech service)" aria-label="Dictate">🎤</button>
     $<input id="budget" type="number" step="0.05" min="0.05" value="0.50">
     <button id="go">Go</button><button id="stop">Stop</button>
   </div>
 </div>
 <script src="panel.js"></script>
+<script src="panel-tools.js"></script>

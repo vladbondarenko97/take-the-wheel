@@ -9,6 +9,10 @@ import { homedir } from 'node:os';
 
 const BLOCKED_SUBCOMMANDS = ['upload']; // attaches local files (say ~/.ssh keys) to a page
 const RAW_ACTIONS = ['click', 'dblclick', 'check', 'uncheck', 'fill', 'type', 'select', 'keys', 'drag'];
+// ttw is our own script: the runner enforces sites, approvals and upload folders. What's left for the guard: commands that
+// belong to the user (start/stop/answer runs), and which ones a small local model may act with.
+const TTW_OWNER = ['run', 'runs', 'stop', 'answer', 'close'];
+const TTW_RAW = ['click', 'dblclick', 'tripleclick', 'rclick', 'mclick', 'hold', 'type', 'key', 'select', 'check', 'uncheck', 'drag', 'upload', 'eval', 'tool'];
 const VALUE_FLAGS = ['--tab', '--width', '--height']; // screenshot flags that take a value, so it isn't mistaken for the path
 
 export const deniedHost = (url, deny) => {
@@ -53,7 +57,8 @@ export function words(seg) {
 function checkSegment(w, cfg) {
   const prefix = cfg.bash.map(p => p.split(' ')).find(p => p.every((x, i) => w[i] === x));
   if (!prefix) return `not an allowed command: "${w.join(' ').slice(0, 80)}". Allowed: ${cfg.bash.join(', ')}`;
-  if (w[0] !== 'opencli') return null; // ttw/labctl are our own scripts with fixed subcommands
+  if (w[0] === 'ttw') return checkTtw(w, cfg);
+  if (w[0] !== 'opencli') return null; // labctl is our own script with fixed subcommands
   const [sub, ...rest] = w.slice(4); // opencli browser --session <session> <sub> …
   if (sub === 'ttw') return `ttw is its own command, not an opencli one: run \`ttw ${rest.join(' ')}\` directly`;
   if (BLOCKED_SUBCOMMANDS.includes(sub)) return `\`${sub}\` is blocked`;
@@ -68,6 +73,16 @@ function checkSegment(w, cfg) {
     if (deniedHost(u, cfg.denySites)) return `denylisted site: ${new URL(u).hostname}`;
   }
   return null;
+}
+
+function checkTtw([, sub, ...rest], cfg) {
+  if (TTW_OWNER.includes(sub)) return `\`ttw ${sub}\` belongs to the user, not to a run`;
+  if (cfg.ttwActs && TTW_RAW.includes(sub)) return `\`ttw ${sub}\` is disabled for this model: act through \`ttw do <ids>\` / \`ttw fill <id> <text>\` (run \`ttw page\` for ids). If ttw can't see the control, stop and tell the user.`;
+  const url = sub === 'open' ? rest[0] : sub === 'tab' && rest[0] === 'new' ? rest[1] : null;
+  if (!url) return null;
+  if (/^[a-z][a-z\d+.-]*:/i.test(url) && !/^https?:\/\//i.test(url)) return `only http(s) URLs can be opened, got "${url.slice(0, 80)}"`;
+  const full = /^https?:/i.test(url) ? url : 'https://' + url;
+  return deniedHost(full, cfg.denySites) ? `denylisted site: ${new URL(full).hostname}` : null;
 }
 
 // `screenshot [path]` writes wherever it's told, so a path must land in the shots folder (the one the
@@ -94,17 +109,17 @@ export function check(tool, input, cfg) {
   }
   if (tool === 'Read') {
     const f = resolve(String(input.file_path ?? ''));
-    return cfg.read.some(d => f.startsWith(resolve(d) + sep)) ? null : 'Read is limited to screenshots from `ttw look`';
+    return cfg.read.some(d => f.startsWith(resolve(d) + sep)) ? null : 'Read is limited to screenshots from `ttw look` and files the user attached or this run downloaded';
   }
   return null; // other tools are already limited by --tools
 }
 
 // What the runner adds to a `claude` spawn: the allowlist itself plus this hook enforcing the same rules.
-export function guardArgs(allowedTools, { shots, denySites, ttwActs = false }) {
+export function guardArgs(allowedTools, { shots, files, denySites, ttwActs = false }) {
   const settings = { hooks: { PreToolUse: [{ matcher: 'Bash|Read', hooks: [{ type: 'command', command: `"${process.execPath}" "${import.meta.filename}"` }] }] } };
   const cfg = {
     bash: allowedTools.filter(t => t.startsWith('Bash(')).map(t => t.slice(5, -1).replace(/ \*$/, '')),
-    read: allowedTools.some(t => t.startsWith('Read(')) ? [shots] : [],
+    read: allowedTools.some(t => t.startsWith('Read(')) ? [shots, ...(files ? [files] : [])] : [],
     shots,
     denySites,
     ttwActs,
