@@ -10,6 +10,7 @@ import { guardArgs, deniedHost } from './guard.mjs';
 import { tap, stats, emit } from './telemetry.mjs';
 import { APPROVED, region, check as bedrockCheck } from './bedrock.mjs';
 import { Bridge, Allowed, perform } from './browser.mjs';
+import { Secrets } from './secrets.mjs';
 import { Store, nextRun, REPEATS, expand, slug, stepLine } from './library.mjs';
 import { wordLimit, countWords, stripMeta } from './writing.mjs';
 
@@ -25,6 +26,8 @@ if (existsSync(ENV_FILE)) for (const l of readFileSync(ENV_FILE, 'utf8').split('
 const TOKEN_FILE = join(HERE, '.token');
 if (!existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, randomBytes(16).toString('hex'), { mode: 0o600 });
 const TOKEN = readFileSync(TOKEN_FILE, 'utf8').trim();
+// Pairing: the extension reads the token from its own folder (web pages and other extensions can't), so there is nothing to paste.
+if (!process.env.TTW_HOME) try { writeFileSync(join(HERE, '..', 'extension', 'token.json'), JSON.stringify(TOKEN), { mode: 0o600 }); } catch {}
 const PROMPT = readFileSync(join(HERE, 'agent-prompt.md'), 'utf8');
 const PROMPT_LAB = readFileSync(join(HERE, 'lab-agent-prompt.md'), 'utf8');
 const PROMPT_WRITING = readFileSync(join(HERE, 'writing-prompt.md'), 'utf8');
@@ -35,7 +38,6 @@ const PROMPT_PLAN = readFileSync(join(HERE, 'lab-plan-prompt.md'), 'utf8');
 // end of the system prompt, reliably makes it emit a real tool call instead (tested 3/3 empty->valid).
 const LOCAL_TOOL_NOTE = '\n\n# How to act\nEvery shell command is run through the Bash tool. Call the Bash tool with its argument named `command`; never write a command as bare text.\n';
 const LAB_SESSIONS = ['instructions', 'vm'];
-const DENY = JSON.parse(readFileSync(join(HERE, 'denylist.json'), 'utf8'));
 const VISION_MODEL = process.env.LABCTL_VISION_MODEL ?? 'gemma-4-12B-it-oQ4e-mtp'; // keep in sync with labctl.mjs's own default
 const VISION_URL = process.env.LABCTL_VISION_URL ?? 'http://localhost:8000/v1'; // same default as labctl.mjs
 // oMLX requires an API key; default to the local oMLX install's own key so it works with no setup.
@@ -62,8 +64,11 @@ const ENV = { ...process.env, PATH: `${join(HERE, 'bin')}${delimiter}${process.e
 // When the runner is started from inside a Claude Code session, don't let the agent inherit that session
 // (remote-control bridge, messaging socket, session ids): it attaches the child to it and bloats every run.
 for (const k of Object.keys(ENV)) if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || k.startsWith('CLAUDE_CODE_')) delete ENV[k];
-const guard = (allowed, ttwActs) => guardArgs(allowed, { shots: SHOTS, files: FILES, denySites: DENY, ttwActs }); // guard.mjs explains why --allowedTools alone isn't enough
-// Which backend the agent's claude runs on: the user's Claude Code login, or Amazon Bedrock with an approved model.
+const guard = (allowed, ttwActs) => guardArgs(allowed, { shots: SHOTS, files: FILES, denySites: blocked.list, ttwActs }); // guard.mjs explains why --allowedTools alone isn't enough
+const secrets = new Secrets(join(HOME, 'secrets.json'), process.env.TTW_HOME ? `take-the-wheel-${process.env.TTW_PORT}` : undefined);
+const custom = new Store(join(HOME, 'endpoint.json')); // one entry { id: 'main', url, model }; its key is the secret `_endpoint`
+// Which backend the agent's claude runs on: the user's Claude Code login, Amazon Bedrock with an approved model, or `custom`: an
+// Anthropic API key, or any server that speaks the Anthropic Messages API (OpenRouter, LiteLLM, vLLM, oMLX …) with any model.
 // model 'local' = the oMLX vision model itself as the agent (oMLX also serves the Anthropic API), so only one model is ever loaded.
 const modelFor = (provider, model, vision = visionCfg()) => {
   if (model === 'local') return { model: vision.model, local: true, env: {
@@ -73,24 +78,29 @@ const modelFor = (provider, model, vision = visionCfg()) => {
     // cache and every turn re-read the whole conversation (23 s -> 130 s per step on a quiz). Off, the cache grows each turn.
     MAX_THINKING_TOKENS: '0' } };
   const alias = ['sonnet', 'opus'].includes(model) ? model : 'haiku';
+  if (provider === 'custom') {
+    const c = custom.list[0] ?? {}, key = secrets.read('_endpoint') ?? '', id = c.model || alias; if (!c.url && !key) throw Error('add an API key or a server address in ⚙ first');
+    return { model: id, custom: !!c.url, env: { ANTHROPIC_API_KEY: key, ...(c.url ? { ANTHROPIC_BASE_URL: c.url, ANTHROPIC_AUTH_TOKEN: key || 'none', API_TIMEOUT_MS: '600000', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } : {}),
+      ...(c.model ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: id, ANTHROPIC_DEFAULT_SONNET_MODEL: id, ANTHROPIC_DEFAULT_OPUS_MODEL: id } : {}) } };
+  }
   return provider === 'bedrock' ? { model: APPROVED[alias], env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: region() } } : { model: alias, env: {} };
 };
 
 // ---- runs
-const bridge = new Bridge(), allowed = new Allowed(join(HOME, 'allowed-sites.json'));
+const bridge = new Bridge(), allowed = new Allowed(join(HOME, 'allowed-sites.json')), blocked = new Allowed(join(HOME, 'blocked-sites.json'));
 const shortcuts = new Store(join(HOME, 'shortcuts.json')), schedules = new Store(join(HOME, 'schedules.json'));
 const runs = new Map(), MAX_RUNS = 5, ASK_MS = 9 * 60e3; // Bash calls are capped at 10 minutes, so a question waits 9
 const active = () => [...runs.values()].filter(r => r.status === 'running');
 const asks = new Map(); // ask id -> { run, resolve }
 function newRun(kind, body, meta) {
   const run = { id: randomBytes(6).toString('hex'), kind, title: String(body.title || body.task).slice(0, 80), convo: body.convo, source: body.source ?? 'panel', startedAt: Date.now(), status: 'running',
-    events: [], subs: new Set(), child: null, client: body.client, mode: ['ask', 'plan'].includes(body.permission) ? body.permission : 'auto', sites: new Set(), planned: false, settings: body.settings };
+    events: [], subs: new Set(), child: null, client: body.client, mode: ['ask', 'plan', 'full'].includes(body.permission) ? body.permission : 'auto', sites: new Set(), planned: false, settings: body.settings };
   const send = tap(meta, ev => { ev = { ...ev, seq: run.events.length }; run.events.push(ev); if (ev.kind === 'session') run.sessionId = ev.id; for (const s of run.subs) s.write(`data: ${JSON.stringify(ev)}\n\n`); });
   run.send = ev => { if (run.status !== 'running') return; if (ev.kind === 'done') run.result = ev; send(ev); };
-  run.ask = ({ text, options = [] }) => new Promise(resolve => {
+  run.ask = ({ text, options = [], secret }) => new Promise(resolve => {
     const id = randomBytes(6).toString('hex'); if (run.status !== 'running') return resolve(null);
-    const t = setTimeout(() => settle(null), ASK_MS), settle = answer => { clearTimeout(t); asks.delete(id); run.send({ kind: 'answered', id, answer }); resolve(answer); };
-    asks.set(id, { run, settle }); run.send({ kind: 'ask', id, text, options }); alertUser(run, { id, title: `${run.title.slice(0, 50)} needs you`, text, options });
+    const t = setTimeout(() => settle(null), ASK_MS), settle = answer => { clearTimeout(t); asks.delete(id); run.send({ kind: 'answered', id, answer: secret && answer != null ? '(hidden)' : answer }); resolve(answer); };
+    asks.set(id, { run, settle }); run.send({ kind: 'ask', id, text, options, secret }); alertUser(run, { id, title: `${run.title.slice(0, 50)} needs you`, text, options });
   });
   runs.set(run.id, run); run.send({ kind: 'run', id: run.id });
   for (const r of [...runs.values()].filter(r => r.status !== 'running').slice(0, -50)) runs.delete(r.id); // keep the last 50 for late viewers
@@ -118,18 +128,18 @@ function stopRun(run) {
   run.stopped = true; for (const a of [...asks.values()]) if (a.run === run) a.settle(null);
   const c = run.child; if (!c) return; c.kill('SIGINT'); setTimeout(() => c.exitCode === null && c.signalCode === null && c.kill('SIGKILL'), 3000);
 }
-const browserOp = (run, op, args = {}) => perform(run, op, args, { bridge, deny: DENY, allowed, dirs: [SHOTS, FILES] });
+const browserOp = (run, op, args = {}) => perform(run, op, args, { bridge, deny: blocked.list, allowed, dirs: [SHOTS, FILES], secrets });
 // Commands from a shell outside any run (you, or Claude Code): one long-lived pseudo-run with its own tab.
 const CLI = { id: 'cli', mode: 'auto', sites: new Set() };
 async function cliOp(op, args) {
-  const begin = url => bridge.send({ run: 'cli', op: 'begin', args: { url }, policy: { deny: DENY } }, {});
+  const begin = url => bridge.send({ run: 'cli', op: 'begin', args: { url }, policy: { deny: blocked.list } }, {});
   try { return await browserOp(CLI, op, args); } catch (e) { if (!/this run has no tab|this run has ended|all of this run's tabs/.test(e.message)) throw e; await begin(); return browserOp(CLI, op, args); }
 }
 
 const WIN = process.platform === 'win32'; // npm global installs are .cmd shims on Windows; spawn/execFile need shell:true to resolve them
 const sh = (cmd, args) => new Promise(r => execFile(cmd, args, { timeout: 20000, shell: WIN }, (e, out, err) => r(String(out || '') + String(err || ''))));
 const unbind = async () => { for (const s of LAB_SESSIONS) await sh('opencli', ['browser', '--session', s, 'unbind']); };
-const denied = url => deniedHost(url, DENY);
+const denied = url => deniedHost(url, blocked.list);
 const json = (res, code, body) => { if (res.headersSent) return res.end(JSON.stringify(body)); res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
 const clip = (s, n = 300) => (s = String(s ?? '')).length > n ? s.slice(0, n) + '…' : s;
 const readBody = req => new Promise(r => { let b = ''; req.on('data', c => b += c); req.on('end', () => { try { r(JSON.parse(b || '{}')); } catch { r({}); } }); });
@@ -236,7 +246,7 @@ function* events(msg, st) {
 }
 
 const agentEnv = run => ({ TTW_RUN_ID: run.id, TTW_PORT: String(PORT), TTW_HOME: HOME, BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '600000' });
-const MODE_NOTE = { ask: ' Permission mode: the user approves each new site; a command may pause while they decide.', plan: ' Permission mode: PLAN FIRST. Look around with read-only commands if you need to, then get `ttw plan "…" --sites …` approved before acting or opening anything.' };
+const MODE_NOTE = { full: ' Permission mode: FULL AUTONOMY. The user approved in advance everything this task needs, including submitting, sending, buying and deleting. Do not ask for confirmation; use `ttw ask` only for information you cannot find.', ask: ' Permission mode: the user approves each new site; a command may pause while they decide.', plan: ' Permission mode: PLAN FIRST. Look around with read-only commands if you need to, then get `ttw plan "…" --sites …` approved before acting or opening anything.' };
 
 async function startTask(body, run) {
   let { task, tabId, tabUrl = '', startUrl, newTab, provider = 'claude', model = 'haiku', maxBudgetUsd = 0.5, sessionId, effort = 'low', search = false, lab = false, localVision = false, useVision = true, visionUrl, visionModel, attachments = [], allowFinish: finishText } = body;
@@ -245,14 +255,14 @@ async function startTask(body, run) {
   // Submitting is only unlocked by the user's own words.
   const said = finishText ?? task, allowFinish = /\b(submit|finish|turn (it )?in|hand (it )?in)\b/i.test(said) && !/\b(don'?t|do not|never|without|not)\b[^.]{0,25}\b(submit|finish)/i.test(said);
   const m = modelFor(provider, model, vision), send = run.send;
-  if (provider === 'bedrock' || m.local) search = false; // WebSearch is an Anthropic server tool: not on Bedrock or oMLX
-  send({ kind: 'start', text: `${m.local ? m.model : model}${provider === 'bedrock' && !m.local ? ' (Bedrock)' : ''} · ${effort} effort · search ${search ? 'on' : 'off'}${!useVision ? ' · vision off' : ''}${lab ? ' · lab mode' : ''}${lab && localVision ? ' · local vision' : ''}${run.mode !== 'auto' ? ` · ${run.mode === 'ask' ? 'asks per site' : 'plan first'}` : ''} · $${maxBudgetUsd} cap` });
+  if (provider === 'bedrock' || m.local || m.custom) search = false; // WebSearch is an Anthropic server tool: not on Bedrock, oMLX or a custom server
+  send({ kind: 'start', text: `${m.local ? m.model : model}${provider === 'bedrock' && !m.local ? ' (Bedrock)' : ''} · ${effort} effort · search ${search ? 'on' : 'off'}${!useVision ? ' · vision off' : ''}${lab ? ' · lab mode' : ''}${lab && localVision ? ' · local vision' : ''}${run.mode !== 'auto' ? ` · ${{ ask: 'asks per site', plan: 'plan first', full: 'full autonomy' }[run.mode]}` : ''} · $${maxBudgetUsd} cap` });
   if (search) task = `SEARCH MODE is on. ${task}`;
   let tab;
   if (lab) tab = 'Sessions "instructions" and "vm" are already bound to their tabs.'; // the panel bound them: only the extension can focus tabs
   else {
     try {
-      const b = await bridge.send({ run: run.id, op: 'begin', args: newTab || tabId == null ? { url: startUrl } : { tabId }, policy: { deny: DENY } }, { client: run.client, timeout: 30000 });
+      const b = await bridge.send({ run: run.id, op: 'begin', args: newTab || tabId == null ? { url: startUrl } : { tabId }, policy: { deny: blocked.list } }, { client: run.client, timeout: 30000 });
       run.browser = true; tab = `Current tab: ${b.url || 'a new empty tab'}.`;
     } catch (e) { send({ kind: 'done', text: `Could not take control of the tab: ${e.message}`, error: true, subtype: 'error', cost: 0, turns: 0 }); return finish(run, 1); }
   }
@@ -273,7 +283,7 @@ async function startTask(body, run) {
     '--system-prompt-snapshot', 'off', // follow-ups use the current prompt, not the one recorded when the conversation began
     '--strict-mcp-config', '--disable-slash-commands', // no MCP connectors or skills: the agent uses neither, and they cost tokens every turn
     '--output-format', 'stream-json', '--verbose'],
-    { cwd: SANDBOX, env: { ...ENV, ...m.env, ...g.env, ...agentEnv(run), TTW_ALLOW_FINISH: allowFinish ? '1' : '0', ...visionEnvFor(vision) }, stdio: ['ignore', 'pipe', 'pipe'], shell: WIN });
+    { cwd: SANDBOX, env: { ...ENV, ...m.env, ...g.env, ...agentEnv(run), TTW_ALLOW_FINISH: allowFinish || run.mode === 'full' ? '1' : '0', ...visionEnvFor(vision) }, stdio: ['ignore', 'pipe', 'pipe'], shell: WIN });
   let buf = '', errBuf = '';
   const st = { labels: {}, q: '' };
   me.stdout.on('data', d => {
@@ -493,6 +503,12 @@ const ROUTES = {
     if (answer === 'Approve') { run.planned = true; for (const s of sites) run.sites.add(s); }
     return { approved: answer === 'Approve', answer: answer === 'Reject' ? null : answer };
   },
+  // The user's answer goes straight into a field (a one-time code, a password): the agent only learns that it was filled.
+  'POST /askinto': async ({ run: id, text, op }) => {
+    const run = runs.get(id); if (!run) throw Error('no such run'); const { url } = await browserOp(run, 'where'), host = new URL(url).hostname;
+    const answer = await run.ask({ text: `${text}\n\n(Your answer is typed into ${host} and not shown to the agent.)`, secret: true }); if (answer == null) return { filled: false };
+    await browserOp(run, 'fill', { ...op, text: answer, onHost: host, secret: undefined, hide: true }); return { filled: true };
+  },
   'POST /answer': ({ id, answer }) => { const a = asks.get(id); if (!a) throw Error('that question is closed'); a.settle(String(answer)); return {}; },
   'POST /stop': ({ run: id }) => { const l = id ? [runs.get(id)].filter(Boolean) : active(); l.forEach(stopRun); return { stopped: l.length }; },
   'GET /runs': () => [...runs.values()].reverse().map(runInfo),
@@ -508,6 +524,18 @@ const ROUTES = {
   },
   'POST /extension/reload': () => bridge.send({ op: 'reload' }, { timeout: 5000 }), // after a deploy changed extension/
   'GET /allowed': () => allowed.list,
+  'GET /blocked': () => blocked.list,
+  'POST /blocked': ({ site }) => { const h = String(site).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').replace(/^(\*\.|www\.)/, ''); if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(h)) throw Error('type a site like example.com'); blocked.add(h); return blocked.list; },
+  'GET /secrets': () => secrets.list(),
+  'POST /secrets': ({ name, site, value }) => { const h = String(site ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').replace(/^www\./, ''); if (!h || String(name).startsWith('_')) throw Error('a saved login needs a name and its site'); secrets.set(name, h, value); return secrets.list(); },
+  'GET /endpoint': () => ({ url: custom.list[0]?.url ?? '', model: custom.list[0]?.model ?? '', hasKey: !!secrets.items._endpoint }),
+  'POST /endpoint': async ({ url = '', model = '', key }) => { // saves it, then makes one tiny request so a typo shows up now
+    url = url.trim().replace(/\/+$/, '').replace(/\/v1(\/messages)?$/, ''); if (url && !/^https?:\/\//i.test(url)) url = 'http://' + url;
+    if (key) secrets.set('_endpoint', '', key); custom.put({ id: 'main', url, model: model.trim() });
+    const m = modelFor('custom', 'haiku'), k = m.env.ANTHROPIC_API_KEY, id = model.trim() || 'claude-haiku-4-5';
+    const r = await fetch(`${url || 'https://api.anthropic.com'}/v1/messages`, { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': k, ...(url ? { authorization: `Bearer ${k}` } : {}) }, body: JSON.stringify({ model: id, max_tokens: 16, messages: [{ role: 'user', content: 'Say OK' }] }) }).catch(e => ({ ok: false, text: () => String(e.cause?.message ?? e.message) }));
+    return { ok: r.ok, model: id, detail: r.ok ? '' : clip(await r.text(), 300) };
+  },
   'POST /files': ({ name, data }) => { const f = `${randomBytes(3).toString('hex')}-${basename(String(name)).replace(/[^\w. ()-]/g, '_').slice(-80)}`; writeFileSync(join(FILES, f), Buffer.from(String(data), 'base64')); return { file: f }; },
   'POST /lab/bind': async ({ session }) => {
     if (!LAB_SESSIONS.includes(session)) throw Error(`session must be one of: ${LAB_SESSIONS.join(', ')}`);
@@ -545,13 +573,13 @@ http.createServer(async (req, res) => {
     if (key === 'POST /task' || key === 'POST /lab/plan') {
       if (!body.task?.trim()) return json(res, 400, { error: 'empty task' });
       if (body.sessionId && !/^[0-9a-f-]{36}$/.test(body.sessionId)) return json(res, 400, { error: 'bad sessionId' });
-      for (const u of [body.tabUrl, body.startUrl]) if (u && denied(u) && !(u === body.tabUrl && (body.writing || body.newTab))) return json(res, 403, { error: `denylisted site: ${new URL(u).hostname}` });
+      for (const u of [body.tabUrl, body.startUrl]) if (u && denied(u) && !(u === body.tabUrl && (body.writing || body.newTab))) return json(res, 403, { error: `${new URL(u).hostname} is on your blocked sites (⚙)` });
       if (active().length >= MAX_RUNS) return json(res, 409, { error: `${MAX_RUNS} tasks are already running` });
       if (body.lab && active().some(r => r.kind === 'lab' || r.kind === 'plan')) return json(res, 409, { error: 'a lab task is already running' });
       return watch(res, launch({ ...body, labPlan: key === 'POST /lab/plan' }));
     }
     if ((m = key.match(/^POST \/schedules\/([\w-]+)\/run$/))) { const s = schedules.list.find(s => s.id === m[1]); if (!s) throw Error('no such schedule'); return json(res, 200, { run: (await runSchedule(s)).id }); }
-    if ((m = key.match(/^DELETE \/(shortcuts|schedules|allowed)\/(.+)$/))) { const id = decodeURIComponent(m[2]); m[1] === 'allowed' ? allowed.remove(id) : (m[1] === 'shortcuts' ? shortcuts : schedules).del(id); return json(res, 200, {}); }
+    if ((m = key.match(/^DELETE \/(shortcuts|schedules|allowed|blocked|secrets)\/(.+)$/))) { const id = decodeURIComponent(m[2]); m[1] === 'allowed' ? allowed.remove(id) : m[1] === 'blocked' ? blocked.remove(id) : m[1] === 'secrets' ? secrets.del(id) : (m[1] === 'shortcuts' ? shortcuts : schedules).del(id); return json(res, 200, {}); }
     if (!ROUTES[key]) return json(res, 404, { error: 'not found' });
     json(res, 200, await ROUTES[key](body, url) ?? {});
   } catch (e) { json(res, 422, { error: e.message, code: e.code }); }

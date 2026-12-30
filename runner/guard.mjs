@@ -70,7 +70,7 @@ function checkSegment(w, cfg) {
   const urls = sub === 'open' ? rest : sub === 'tab' && rest[0] === 'new' ? rest.slice(1) : [];
   for (const u of urls.filter(x => !x.startsWith('-') || x.includes(':'))) {
     if (!/^https?:\/\//i.test(u)) return `only http(s) URLs can be opened, got "${u.slice(0, 80)}"`;
-    if (deniedHost(u, cfg.denySites)) return `denylisted site: ${new URL(u).hostname}`;
+    if (deniedHost(u, cfg.denySites)) return `blocked by the user: ${new URL(u).hostname}`;
   }
   return null;
 }
@@ -82,7 +82,7 @@ function checkTtw([, sub, ...rest], cfg) {
   if (!url) return null;
   if (/^[a-z][a-z\d+.-]*:/i.test(url) && !/^https?:\/\//i.test(url)) return `only http(s) URLs can be opened, got "${url.slice(0, 80)}"`;
   const full = /^https?:/i.test(url) ? url : 'https://' + url;
-  return deniedHost(full, cfg.denySites) ? `denylisted site: ${new URL(full).hostname}` : null;
+  return deniedHost(full, cfg.denySites) ? `blocked by the user: ${new URL(full).hostname}` : null;
 }
 
 // `screenshot [path]` writes wherever it's told, so a path must land in the shots folder (the one the

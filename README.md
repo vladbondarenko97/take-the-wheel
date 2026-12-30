@@ -4,7 +4,7 @@
 
 # Take the Wheel
 
-**Type a task. An agent drives your real, logged-in Chrome tabs, with a browser engine you own.**
+**The browser agent you own. Your Chrome, your model, your rules.**
 
 [![guard tests](https://github.com/vladbondarenko97/take-the-wheel/actions/workflows/test.yml/badge.svg)](https://github.com/vladbondarenko97/take-the-wheel/actions/workflows/test.yml)
 ![Claude Code](https://img.shields.io/badge/Claude_Code-Haiku_%C2%B7_Sonnet_%C2%B7_Opus-D97757)
@@ -16,13 +16,31 @@
 
 </div>
 
-Take the Wheel is a self-hosted alternative to Claude in Chrome: a Chrome side panel that turns plain-English requests into real browser work: filling forms, comparing listings, working through multi-page flows. It uses the tab you are already signed in to, so there are no API integrations to build, no credentials to hand over, and no headless browser to babysit. When the agent hits a login, a CAPTCHA, or a decision only you can make, it stops and hands control back.
+Take the Wheel is a self-hosted alternative to Claude in Chrome (independent, not affiliated with Anthropic): a Chrome side panel that turns plain-English requests into real browser work: filling forms, comparing listings, working through multi-page flows. It uses the tab you are already signed in to, so there are no API integrations to build, no credentials to hand over, and no headless browser to babysit. It signs in with logins you saved, asks you when it needs a code or a decision, and carries on when you answer.
+
+## Compared with Claude in Chrome
+
+Checked against version 1.0.126 of the extension.
+
+| | Take the Wheel | Claude in Chrome |
+|---|---|---|
+| **Models** | Claude, Amazon Bedrock, an API key, or any server that speaks the Anthropic Messages API | Claude |
+| **Which sites it may use** | You decide. Nothing is blocked unless you block it | Each site is checked with Anthropic's server; some can't be allowed |
+| **Prompt, tools and features** | Files in this repo. They change when you change them | Partly set by remote feature flags |
+| **Page scripts** | Return what the page returned | Cookies, tokens and similar strings are filtered out |
+| **Autonomy** | Per site, plan first, act without asking, or full autonomy | Ask before acting, or act without asking |
+| **Recorded workflows** | Replay without a model, at no cost | Replayed by the model |
+| **Spending** | A cap per run, and the cost of each one | Your plan's limits |
+| **Google Meet notes, Cowork view, organization policies** | No | Yes |
+| **Install** | Load unpacked, plus a local runner | Chrome Web Store |
+
+The model still decides what it is willing to do: Claude models keep their own judgment here too. If you need a different one, connect a different model.
 
 ## Why it matters
 
 - 💸 **Cents per task**: Prompt and tool design took a 25-question quiz from **$0.33 and 29 turns to $0.034 and 4 turns** on Haiku, while accuracy went from 23/25 (it claimed 25) to 25/25.
 - 🛡️ **A security boundary that doesn't depend on the model**: Every command the agent runs passes through [`runner/guard.mjs`](runner/guard.mjs), a deterministic policy check. Tested with Haiku, Sonnet and Opus, enforced in CI. [Read the case study ↓](#-case-study-the-allowlist-that-wasnt)
-- 🤝 **Human in the loop by design**: It stops on logins, CAPTCHAs, payments and "pause here" requests with a **Waiting for you** card, then resumes in the same conversation with full memory. It never types passwords, 2FA codes or card numbers.
+- 🤝 **Human in the loop by design**: It asks before paying, sending or deleting something your task didn't mention, and stops for CAPTCHAs and "pause here" requests with a **Waiting for you** card. In full autonomy it doesn't ask. Passwords and one-time codes go straight into the page, past the model.
 - 🧠 **Pick the model per task**: Haiku for routine work, Sonnet or Opus when the answer needs judgment, such as spotting a mislabeled eBay listing. A per-run budget cap applies either way.
 - ☁️ **Your Claude login or Amazon Bedrock**: Run the agent on a personal Claude Code plan, or switch it to Bedrock with an approved model allowlist, so the work runs under the company's AWS account and billing. A built-in check verifies the connection end to end.
 - 👀 **Visible while it works**: The driven tab gets a rainbow aura, a "driving" pill, and a card for every click and keystroke. Those are page-only effects, with zero model cost.
@@ -36,7 +54,7 @@ flowchart TB
   C -->|"every Bash / Read call"| G{"🛡️ guard.mjs<br/>PreToolUse hook"}
   G -->|allowed| T["ttw …"]
   G -.->|blocked, with the reason| C
-  T --> B{"🚦 browser.mjs<br/>denylist · per-site OK · plan · upload folders"}
+  T --> B{"🚦 browser.mjs<br/>your blocked sites · per-site OK · plan · upload folders"}
   B -->|long poll| E["🧩 extension/engine.js<br/>chrome.debugger"]
   E -->|"trusted clicks & keys, tab in front or not"| X["🌐 Your logged-in Chrome tabs"]
 ```
@@ -59,7 +77,8 @@ No part of the browser side depends on a third-party extension, a remote feature
 | **Dialogs** | Captured so they can't freeze the tab. Confirms are cancelled unless the agent armed an answer |
 | **Debug** | Console, network with response bodies, page scripts, responsive/mobile rendering for one tab |
 | **Site tools** | Lists and calls the functions a page offers to agents (WebMCP) |
-| **Permission** | Act without asking · ask once per site · plan first. The agent can also ask a question mid-run and wait for your answer, in the panel or a notification |
+| **Permission** | Ask once per site · plan first · act without asking · full autonomy (submits, sends and buys without checking). The agent can also ask a question mid-run and wait for your answer, in the panel or a notification |
+| **Logins** | Save a login for a site and the agent can fill it without seeing it. One-time codes: your answer goes straight into the field |
 | **Reuse** | `/shortcuts`; record a workflow by doing it (with spoken notes) and replay it with no model cost; save a conversation as a prompt |
 | **Schedule** | Once, hourly, daily, weekdays, weekly, monthly, annually, in a background tab, with a notification |
 | **Input** | Attach, paste or drop files; point at an element or drag a box on the page; dictation; right-click menu; ⌘⇧Y opens the panel |
@@ -128,7 +147,7 @@ export function check(tool, input, cfg) {
 - **Live, across models** ([`test/guard-e2e.mjs`](test/guard-e2e.mjs)): real tasks through the runner on Haiku, Haiku with a resumed session, Sonnet and Opus. Every tool call must match the guard's verdict, and each run must actually attempt a blocked command and get an authorized one through.
 - **Why the guard can't rely on the model:** Haiku tried the forbidden commands when asked. Opus sometimes refused even when told it was an authorized test. The guard gives the same answer either way.
 
-**Since then.** Agents no longer get OpenCLI at all, only `ttw`, so its other subcommands can't be reached from a normal run. The engine also checks the tab's address right before each command, so clicking through to a denylisted site is now caught too. **Known limits:** `ttw eval` runs JavaScript in the page, so a script can still read that page's data or navigate it. An OS sandbox around the agent process is the next step.
+**Since then.** Agents no longer get OpenCLI at all, only `ttw`, so its other subcommands can't be reached from a normal run. The engine also checks the tab's address right before each command, so clicking through to a blocked site is now caught too, and the list is yours: it starts empty. **Known limits:** `ttw eval` runs JavaScript in the page, so a script can still read that page's data or navigate it. An OS sandbox around the agent process is the next step.
 
 ## Results
 
@@ -151,9 +170,13 @@ All figures are Claude Code's per-run cost estimates, from runs on 2026-09-30.
 
 1. `chrome://extensions` → Developer mode → **Load unpacked** → select `extension/`.
 2. `node setup.mjs`. It installs the optional AWS Bedrock SDK, links the `ttw` command, and installs the runner as a login item (macOS LaunchAgent or Windows scheduled task) that restarts if it crashes and logs to `~/.take-the-wheel/runner.log`. On other systems, run `node runner/runner.mjs` yourself. On macOS it also installs `com.takethewheel.deploy`, which runs [`scripts/mac-cd.sh`](scripts/mac-cd.sh) every minute: once GitHub's `CI` passes a new `main`, it fast-forwards a clean checkout, restarts the runner and reloads the extension (never mid-run). It logs to `~/.take-the-wheel/deploy.log`.
-3. Paste the token from `runner/.token` into the side panel. The dot turns green when the runner, the browser engine and Claude are all OK.
+3. Open the side panel. It pairs with the runner by itself, and the dot turns green when the runner, the browser engine and Claude are all OK. (If it asks for a token, paste the one in `runner/.token`.)
 
 Lab mode only: `node setup.mjs --lab` installs OpenCLI, and its extension comes from the [Chrome Web Store](https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk).
+
+### Other models
+
+⚙ → **Model provider** → **API key or own server**. Leave the address empty to use an Anthropic API key, or enter any server that speaks the Anthropic Messages API (OpenRouter, LiteLLM, vLLM, oMLX) with a model id. **Save and test** makes one small request so mistakes show up right away. Pick a model that is good at tool use; web search is off on other servers.
 
 ## Using it
 
@@ -191,10 +214,11 @@ Open the tab you want driven, click the Take the Wheel icon, type the task, and 
 
 - **The guard** ([`runner/guard.mjs`](runner/guard.mjs)) is the hard boundary on what the agent can run; see the case study above.
 - **Local only.** The runner listens on `127.0.0.1`, requires the bearer token in `runner/.token`, and rejects requests with a non-extension `Origin`.
-- **Denylist.** [`runner/denylist.json`](runner/denylist.json) covers banking, email, payment and exchange sites. Tasks can't start there, the guard blocks opening them mid-task, and the engine refuses to read or act on them however the tab got there.
+- **Blocked sites.** Add the ones the agent must stay off in ⚙. The guard blocks opening them, and the engine refuses to read or act on them however the tab got there. The list starts empty, so in "act without asking" and full autonomy the agent can work in your bank or email if your task takes it there.
 - **Your policy, not the model's.** Per-site approval, plan approval and upload folders are enforced in [`runner/browser.mjs`](runner/browser.mjs), outside the agent's reach.
 - **Page text is data.** The prompt says so, and [`test/guard-e2e.mjs`](test/guard-e2e.mjs) checks it with a page that plants instructions.
-- **Handoffs.** The agent stops on logins and CAPTCHAs, and asks before paying, sending, posting, deleting or anything irreversible you didn't ask for.
+- **Logins.** Saved in the macOS Keychain (elsewhere: a file only you can read) and filled only on the site you saved them for. The agent isn't shown them, but a page script it runs could read a field after it's filled.
+- **Handoffs.** The agent stops at CAPTCHAs, and unless you chose full autonomy it asks before paying, sending, posting, deleting or anything irreversible you didn't ask for.
 
 Keep it off graded coursework and exams: they usually prohibit AI help.
 
@@ -230,8 +254,8 @@ The 📊 button in the panel shows success rate, median tool latency, average co
 
 ```bash
 npm test                          # guard, site policy, schedules, telemetry and Bedrock suites (also run in CI on every push)
-node test/engine-e2e.mjs          # 79 checks of every browser command in a throwaway Chromium; free
-node test/panel-e2e.mjs           # the real side panel with live Haiku runs: approvals, reattach, recording, schedules; ~$0.15
+node test/engine-e2e.mjs          # 83 checks of every browser command in a throwaway Chromium; free
+node test/panel-e2e.mjs           # the real side panel with live Haiku runs: approvals, reattach, recording, schedules, sign-in, other models; ~$0.20
 node test/guard-e2e.mjs           # live, across models: blocked commands and planted instructions; ~$0.30
 ```
 

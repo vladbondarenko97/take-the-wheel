@@ -54,7 +54,11 @@ ok('download', await ttw('click', '#dl'), /NOTE: A download started/); ok('wait 
 const nt = await ttw('click', '#blank'); ok('a new tab joins the run', nt, /NOTE: A new tab opened: tab \d+/); const id = nt.match(/tab (\d+)/)?.[1];
 await ttw('tab', 'use', id); ok('text as markdown', await ttw('text'), /# Second page\s+Read \[the first\]\(http.*engine\.html\)\./); ok('tabs', await ttw('tabs'), /engine fixture[\s\S]*\* \d+ {2}Page two/);
 ok('close a tab', await ttw('tab', 'close', id), /closed/); ok('falls back to the remaining tab', await ttw('click', '#nav'), /→ .*two\.html "Page two"/); ok('back', await ttw('back'), /engine\.html/); ok('forward', await ttw('forward'), /two\.html/);
-ok('stale ref is explained', await ttw('click', 'r999'), /r999 is gone/); ok('file: is refused', await ttw('open', 'file:///etc/hosts'), /only http\(s\)/); ok('denylisted site is refused', await ttw('open', 'https://chase.com'), /denylisted site: chase\.com/);
+ok('stale ref is explained', await ttw('click', 'r999'), /r999 is gone/); ok('file: is refused', await ttw('open', 'file:///etc/hosts'), /only http\(s\)/); ok('a site the user blocked is refused', await ttw('open', 'https://chase.com'), /blocked by the user: chase\.com/);
+await api('/secrets', { name: 'demo', site: '127.0.0.1', value: 'pä"ss w0rd' }); await api('/secrets', { name: 'other', site: 'bank.example', value: 'nope' });
+await ttw('open', `${U}/engine.html`); const sf = await ttw('fill', '#pw', '--secret', 'demo'); ok('saved login fills', await ttw('eval', 'pw.value'), /^pä"ss w0rd$/); ok('… without showing it', sf + await ttw('secrets'), /^(?![\s\S]*w0rd)[\s\S]*the saved value[\s\S]*demo {2}\(127\.0\.0\.1\)/);
+ok('… and only on its own site', await ttw('fill', '#email', '--secret', 'other'), /saved for bank\.example, not for 127\.0\.0\.1/);
+for (const n of ['demo', 'other']) await api(`/secrets/${n}`, undefined, 'DELETE'); ok('login deleted', await ttw('secrets'), /no logins/);
 ok('unreachable site', await ttw('open', 'http://127.0.0.1:9/'), /✗/);
 // The quiz/form layer on the sample quiz page.
 cpSync(join(import.meta.dirname, 'quiz.html'), join(FIX, 'quiz.tmp.html')); await ttw('open', `${U}/quiz.tmp.html`); const q = await ttw('page'); ok('page digest', q, /CHOICES[\s\S]*c1/);

@@ -91,7 +91,7 @@ function askCard(d, x) {
   if (x.closed) { acts.textContent = x.answer != null ? `→ ${x.answer}` : 'no answer in time'; return; }
   const send = async answer => { if (!answer) return; try { await api('POST', '/answer', { id: x.id, answer }); } catch (e) { acts.textContent = '✗ ' + e.message; } };
   for (const o of x.options ?? []) acts.append(Object.assign(document.createElement('button'), { textContent: o, onclick: () => send(o) }));
-  const i = Object.assign(document.createElement('input'), { type: 'text', placeholder: x.options?.length ? 'or type an answer' : 'your answer' });
+  const i = Object.assign(document.createElement('input'), { type: x.secret ? 'password' : 'text', placeholder: x.options?.length ? 'or type an answer' : 'your answer' });
   i.onkeydown = e => { if (e.key === 'Enter') send(i.value.trim()); }; acts.append(i);
 }
 
@@ -101,11 +101,14 @@ function log(convo, text, cls = '', x) {
   if (convo.id === current) addLine(text, cls, x);
 }
 
+// The runner leaves its token in this extension's folder; re-read it when the saved one stops working.
+async function pair() { const t = await fetch('token.json', { cache: 'no-store' }).then(r => r.json()).catch(() => null); if (t && t !== $('token').value) { $('token').value = t; await chrome.storage.local.set({ token: t }); return true; } }
 async function health() {
   try {
     const r = await fetch(`${RUNNER}/health`, { headers: auth() });
+    if (r.status === 401 && await pair()) return health();
     const h = await r.json();
-    $('dot').className = r.ok && h.ok ? 'ok' : 'bad';
+    $('dot').className = r.ok && h.ok ? 'ok' : 'bad'; $('tokenRow').hidden = r.status !== 401;
     $('dot').title = r.ok ? `${h.claude || 'claude CLI not found'}\n${h.browser ? 'browser engine connected' : 'browser engine not connected yet (give it a few seconds)'}` : h.error;
     if (h.vision) { $('visionUrl').placeholder = h.vision.url + ' (default)'; $('visionModel').placeholder = h.vision.model + ' (default)'; }
   } catch { $('dot').className = 'bad'; $('dot').title = 'runner not reachable: run `node setup.mjs` once (autostart), or `node runner/runner.mjs`'; }
@@ -113,7 +116,7 @@ async function health() {
 
 const show = {
   run: (e, c) => { c.runId = e.id; if (c.id === current) render(true); },
-  ask: (e, c) => log(c, e.text, 'ask', { id: e.id, options: e.options }),
+  ask: (e, c) => log(c, e.text, 'ask', { id: e.id, options: e.options, secret: e.secret }),
   answered: (e, c) => { const l = c.log.find(l => l[2]?.id === e.id); if (l) Object.assign(l[2], { closed: true, answer: e.answer }); if (c.id === current) render(true); },
   session: (e, c) => { c.sessionId = e.id; },
   start: (e, c) => log(c, `● ${e.text}`, 'step'),
@@ -282,9 +285,9 @@ async function loadStats() {
   } catch { $('sNote').textContent = 'runner not reachable'; }
 }
 $('statsBtn').onclick = () => { $('stats').hidden = !$('stats').hidden; if (!$('stats').hidden) loadStats(); };
-$('gear').onclick = () => { $('settings').hidden = $('visionSettings').hidden = $('providerSettings').hidden = !$('settings').hidden; };
+$('gear').onclick = () => { $('settings').hidden = $('visionSettings').hidden = $('siteSettings').hidden = $('providerSettings').hidden = !$('settings').hidden; };
 // WebSearch is an Anthropic server tool: none on Bedrock or a local (oMLX) model, so the box is greyed out there.
-const applyProvider = () => { const b = $('provider').value === 'bedrock' || $('model').value === 'local'; $('search').disabled = b; if (b) $('search').checked = false; };
+const applyProvider = () => { const b = $('provider').value === 'bedrock' || $('model').value === 'local'; $('search').disabled = b; $('endpointForm').hidden = $('provider').value !== 'custom'; $('bedrockTest').hidden = $('provider').value !== 'bedrock'; if (b) $('search').checked = false; };
 chrome.storage.local.get('provider', s => { $('provider').value = s.provider || 'claude'; applyProvider(); });
 $('provider').onchange = () => { chrome.storage.local.set({ provider: $('provider').value }); applyProvider(); };
 $('bedrockTest').onclick = async () => {

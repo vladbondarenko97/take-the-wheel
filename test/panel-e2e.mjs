@@ -1,7 +1,8 @@
 // Live test of the whole product: node test/panel-e2e.mjs   (real Haiku runs, roughly $0.15 of plan usage; never touches your own Chrome)
 // Opens the real side panel in a throwaway Chromium and uses it like a person would, through DevTools.
+import http from 'node:http';
 import { writeFileSync } from 'node:fs';
-import { ok, api, ttw, U, DEVTOOLS, finish, until } from './harness.mjs';
+import { ok, api, ttw, U, PORT, TOKEN, DEVTOOLS, finish, until } from './harness.mjs';
 
 const targets = () => fetch(`http://127.0.0.1:${DEVTOOLS}/json/list`).then(r => r.json());
 async function connect(find) {
@@ -24,6 +25,7 @@ const go = task => panel.js(`document.getElementById('task').value = ${JSON.stri
 const idle = (ms = 120000) => until(async () => await panel.js(`!cur().runId && cur().log.length > 1`), ms);
 const logText = () => panel.js(`document.getElementById('log').innerText`);
 const page = e => web.js(e);
+const fetchEvents = async () => { const [r] = await api('/runs'); return (await fetch(`http://127.0.0.1:${PORT}/runs/${r.id}/events`, { headers: { authorization: `Bearer ${TOKEN}` } })).text(); };
 
 // 1. a normal task on the user's tab, with an attachment
 await panel.js(`addFiles([new File(['Preferred name: Zebulon Quill'], 'me.txt', { type: 'text/plain' })])`);
@@ -72,4 +74,24 @@ await api('/schedules', { title: 'Headline check', task: 'What is the main headi
 const s = await until(async () => { const [x] = await api('/schedules'); return /done|failed/.test(x.last?.status) && x; }, 120000); ok('schedule ran', JSON.stringify(s), /"status":"done","text":".*Second page/); ok('… and is due again tomorrow', String((s?.next - Date.now()) / 3600e3), /^2[34]/);
 ok('… without taking over the screen', await worker.js(`(await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.url`), new RegExp('^' + front?.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'));
 ok('… and has its own conversation', await until(() => panel.js(`Object.values(convos).map(c => c.title).join()`).then(t => /Headline check/.test(t) && t), 15000), /⏰ Headline check/);
+
+// 7. saved login + one-time code answered into the field, then a submit without further questions in full autonomy
+await panel.js(`newConvo(); document.getElementById('permission').value = 'full'; saveSettings()`); await api('/secrets', { name: 'demo-login', site: '127.0.0.1', value: 'open-sesame' });
+await page(`location.href = '${U}/login.html'`); await until(() => page(`document.title === 'Sign in' && !!document.getElementById('pw')`).catch(() => false));
+await go('Sign in here with my saved login. The one-time code is on my phone. Then place the order and tell me the order number.');
+ok('asks for the code in a hidden box', await until(() => panel.js(`document.querySelector('#log .ask input')?.type`), 90000), /^password$/);
+await panel.js(`(() => { const i = document.querySelector('#log .ask input'); i.value = '424242'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); })()`); await idle();
+ok('signed in and submitted', await page(`document.body.dataset.sent + document.body.innerText`), /^1[\s\S]*7781/); const l7 = await logText(); ok('one question only, order number reported', `${await panel.js(`document.querySelectorAll('#log .ask').length`)} ${l7}`, /^1 [\s\S]*7781/);
+ok('neither secret is in the run or the log', JSON.stringify(await panel.js(`JSON.stringify(cur().log)`)) + await fetchEvents(), /^(?![\s\S]*(open-sesame|424242))/); await api('/secrets/demo-login', undefined, 'DELETE');
+
+// 8. any model behind an Anthropic-compatible server (a stand-in here): right address, key and model id
+const seen = []; const llm = http.createServer((q, r) => { let b = ''; q.on('data', d => b += d); q.on('end', () => {
+  let j = {}; try { j = JSON.parse(b); } catch {} seen.push(`${q.url.split('?')[0]} ${q.headers['x-api-key'] ?? q.headers.authorization} ${j.model}`);
+  const m = { id: 'msg_1', type: 'message', role: 'assistant', model: j.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 1 } }, text = 'Hello from another model';
+  if (!j.stream) { r.writeHead(200, { 'content-type': 'application/json' }); return r.end(JSON.stringify({ ...m, content: [{ type: 'text', text }], stop_reason: 'end_turn' })); }
+  r.writeHead(200, { 'content-type': 'text/event-stream' }); for (const e of [{ type: 'message_start', message: m }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } }, { type: 'message_stop' }]) r.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`); r.end();
+}); }); await new Promise(r => llm.listen(0, '127.0.0.1', r));
+await panel.js(`document.getElementById('gear').click(); document.getElementById('provider').value = 'custom'; applyProvider(); document.getElementById('epUrl').value = '127.0.0.1:${llm.address().port}/v1'; document.getElementById('epModel').value = 'acme/any-model'; document.getElementById('epKey').value = 'k-123'; document.getElementById('endpointForm').requestSubmit()`);
+ok('endpoint saved and tested', await until(() => panel.js(`document.getElementById('epResult').textContent`).then(t => t.length > 1 && t)), /✓ acme\/any-model answered/); await shot('/tmp/ttw-panel-5.png'); await panel.js(`document.getElementById('gear').click(); newConvo()`);
+await go('Say hello.'); await idle(); ok('a run on another model', await logText(), /Hello from another model/); ok('… with its key and model id', seen.join('\n'), /^(\/v1\/messages\S* (Bearer )?k-123 acme\/any-model\n?)+$/); llm.close(); await api('/secrets/_endpoint', undefined, 'DELETE');
 finish();

@@ -144,7 +144,7 @@
   <button id="statsBtn" title="analytics">📊</button>
   <button id="gear" title="settings">⚙</button>
 </div>
-<div class="row top">
+<div class="row top" id="tokenRow" hidden>
   <input id="token" type="password" placeholder="runner token">
 </div>
 <div class="row top settings-panel" id="settings" hidden>
@@ -161,14 +161,25 @@
   <select id="provider" title="Where the agent's Claude runs">
     <option value="claude">Claude Code login</option>
     <option value="bedrock">AWS Bedrock</option>
+    <option value="custom">API key or own server</option>
   </select>
   <button id="bedrockTest" title="Invoke the approved model on Bedrock once and verify the answer">Test Bedrock</button>
   <span id="bedrockResult"></span>
+  <form id="endpointForm" style="flex-basis:100%;display:grid;gap:6px" hidden>
+    <input type="text" id="epUrl" placeholder="Server address (empty = Anthropic API)" title="Any server that speaks the Anthropic Messages API: OpenRouter, LiteLLM, vLLM, oMLX …">
+    <input type="text" id="epModel" placeholder="Model id (empty = the model chosen below)">
+    <input type="password" id="epKey" placeholder="API key" autocomplete="off">
+    <div style="display:flex;gap:8px;align-items:center"><button class="primary">Save and test</button><span id="epResult"></span></div>
+  </form>
+</div>
+<div class="row top settings-panel" id="siteSettings" hidden>
+  <form id="blockForm" style="display:flex;gap:6px;flex-basis:100%"><input type="text" id="blockIn" placeholder="Block a site, e.g. mybank.com" aria-label="Site to block" style="flex:1;min-width:0"><button>Block</button></form><span id="blockedList" style="flex-basis:100%"></span>
+  <form id="secretForm" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;flex-basis:100%"><input type="text" id="seName" placeholder="Saved login name" aria-label="Login name"><input type="text" id="seSite" placeholder="its site" aria-label="Site"><input type="password" id="seValue" placeholder="password" title="Kept in the macOS Keychain, filled only on that site, not shown to the agent" aria-label="Password" autocomplete="off"><button>Save login</button></form><span id="secretList" style="flex-basis:100%"></span><span id="siteMsg"></span>
 </div>
 <div class="row top settings-panel" id="visionSettings" hidden>
   Local vision server:
-  <input id="visionUrl" style="flex: 2; min-width: 0" title="oMLX address, e.g. http://my-mac-mini:8000/v1 or a Tailscale IP (empty = runner default)">
-  <input id="visionModel" style="flex: 1; min-width: 0" title="oMLX vision model (empty = runner default)">
+  <input type="text" id="visionUrl" style="flex: 2; min-width: 0" title="oMLX address, e.g. http://my-mac-mini:8000/v1 or a Tailscale IP (empty = runner default)">
+  <input type="text" id="visionModel" style="flex: 1; min-width: 0" title="oMLX vision model (empty = runner default)">
   <button id="visionTest">Test</button>
   <span id="visionResult"></span>
 </div>
@@ -212,7 +223,7 @@
   <div class="row controls-row" style="padding: 8px 0 0">
     <select id="model"><option value="haiku">Haiku</option><option value="sonnet">Sonnet</option><option value="opus">Opus</option><option value="local" title="The local oMLX model (the vision model field, default Gemma 4 12B) runs the agent: free, slower, no web search">Gemma 12B (local)</option></select>
     <select id="effort" title="reasoning effort (remembered per model)"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
-    <select id="permission" title="When the agent may act without asking you"><option value="auto">Act without asking</option><option value="ask">Ask per site</option><option value="plan">Plan first</option></select>
+    <select id="permission" title="When the agent may act without asking you"><option value="auto">Act without asking</option><option value="ask">Ask per site</option><option value="plan">Plan first</option><option value="full" title="Submits, sends, buys and deletes without checking with you when the task needs it">Full autonomy</option></select>
     <span class="spacer" style="flex: 0 0 4px"></span>
     <div class="toggles">
       <label title="On: can take screenshots (ttw look / Read) when text alone isn't enough, e.g. a question about an image. Off: text only (state/extract/find) -- no screenshots at all, so it can't fall back to reading prices/listings visually instead of as text."><input id="useVision" type="checkbox" checked> Use vision</label>

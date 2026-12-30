@@ -15,7 +15,8 @@ Go:     open <url> | back | forward | reload | tabs | tab new [url] | tab use <i
 Wait:   wait <seconds> | wait text "<text>" | wait selector "<css>" | wait idle | wait download   [--timeout seconds]
 Debug:  console [--errors] [--pattern re] | network [--pattern re] [--failed] [--body id] | eval "<js>" | resize W H [--mobile] | resize off
 Site:   tools | tool <name> '<json>' | dialog accept|dismiss ["text"] | downloads | gif start|stop | replay <name> [--set "Field=value"] | note "<text>"
-User:   ask "<question>" [--options "A|B"] | plan "<steps>" --sites a.com,b.com
+User:   ask "<question>" [--options "A|B"] | ask "<question>" --into <target> (typed into the field, hidden from you) | secrets | fill <target> --secret <name>
+        | plan "<steps>" --sites a.com,b.com
 Yours:  run "<task>" [--model m] [--mode auto|ask|plan] [--url u] | runs | stop [id] | answer <ask id> "<text>" | close   (not available to agents)`;
 
 const HOME = process.env.TTW_HOME || join(homedir(), '.take-the-wheel');
@@ -31,7 +32,7 @@ const state = () => existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE,
 const saveState = s => writeFileSync(STATE_FILE, JSON.stringify(s));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-const VALUE = new Set(['mods', 'repeat', 'from', 'start', 'max', 'at', 'timeout', 'pattern', 'body', 'options', 'sites', 'model', 'mode', 'url', 'budget', 'effort', 'level', 'limit', 'tab']);
+const VALUE = new Set(['secret', 'into', 'mods', 'repeat', 'from', 'start', 'max', 'at', 'timeout', 'pattern', 'body', 'options', 'sites', 'model', 'mode', 'url', 'budget', 'effort', 'level', 'limit', 'tab']);
 const flags = { set: [] }, args = [];
 for (let i = 0; i < raw.length; i++) {
   const m = raw[i].match(/^--([a-z]+)(?:=([\s\S]*))?$/);
@@ -86,8 +87,8 @@ async function waitForChange(oldFp) {
 const shown = fp => { const s = state(); s.shown = { ppid: process.ppid, fp }; saveState(s); };
 async function doIds() {
   const finishOk = !!flags.finish, ids = args, s = state(), lastQ = st => st.total && st.cur && st.cur >= st.total;
-  // --finish (submit / advance past the last question) only works when the user's own task asked to submit.
-  if (finishOk && AGENT && process.env.TTW_ALLOW_FINISH !== '1') die('refused: --finish needs the user to have asked to submit/finish in their task. Stop and ask (Waiting for you).');
+  // --finish (submit / advance past the last question): if the task didn't ask to submit, the user is asked first.
+  if (finishOk && AGENT && process.env.TTW_ALLOW_FINISH !== '1') { const r = await call('/ask', { run: RUN, text: 'Submit now? Your task did not say to.', options: ['Submit', 'Not yet'] }); if (r.answer !== 'Submit') die(`not submitted: the user ${r.answer == null ? 'has not answered' : `said "${r.answer}"`}. Stop here (Waiting for you).`); }
   // One advance per Bash call: commands chained with && share one shell, so the same parent pid means "you haven't read the new page yet".
   if (s.advancePpid === process.ppid) die('refused: you already advanced in this command and have not read the new question yet. Read the digest above, then answer it in a separate call.');
   if (!ids.length) die('usage: ttw do <id>… [--finish]');
@@ -97,7 +98,7 @@ async function doIds() {
     const it = s.map[id], last = `refused: this looks like the last question (${s.cur} of ${s.total}); advancing may submit. Stop here unless the user asked to submit.`;
     if (id === 'next') { if (lastQ(s) && !finishOk) die(last); continue; }
     if (!it) die(`unknown id ${id}: run \`ttw page\` first (ids change when the page changes)`);
-    if (it.kind === 'finish' && !finishOk) die(`refused: ${id} is a FINISH/submit button. Only use --finish if the user explicitly asked to submit.`);
+    if (it.kind === 'finish' && !finishOk) die(`refused: ${id} is a FINISH/submit button. Add --finish to press it.`);
     if (it.kind === 'advance' && lastQ(s) && !finishOk) die(last);
   }
   let advanced = false;
@@ -170,6 +171,7 @@ const COMMANDS = {
   async type() { const t = args.length > 1 ? target(args) : {}; done(await op('type', { ...t, text: args.join(' ').replace(/\\n/g, '\n'), enter: flags.enter, slow: flags.slow, force: flags.force })); },
   async key() { if (!args.length) die('usage: ttw key enter | cmd+a | down down enter'); done(await op('key', { keys: args, repeat: Math.min(100, +(flags.repeat ?? 1)) })); },
   async fill() {
+    if (flags.secret) return done(await op('fill', { ...target(args), secret: flags.secret }));
     const id = args[0], quiz = /^i\d+$/.test(id) && state().map[id]; if (/^i\d+$/.test(id) && !quiz) die(`${id} is not an input id from the last \`ttw page\``);
     const t = target(args), r = await op('fill', { ...t, text: args.join(' ') });
     if (!quiz) return done(r); const d = await digest(); shown(d.fp); say(d.text);
@@ -220,7 +222,10 @@ const COMMANDS = {
     const h = state().host || new URL((await op('where')).url).hostname, text = args.join(' ').trim();
     if (!text || text.length > 1500) die('usage: ttw note "<up to 1500 chars>"'); writeFileSync(join(SITES, h + '.md'), text + '\n'); say(`Saved notes for ${h}.`);
   },
-  async ask() { const r = await call('/ask', { run: RUN, text: args.join(' '), options: flags.options?.split('|').map(s => s.trim()).filter(Boolean) }); say(r.answer != null ? `The user answered: ${r.answer}` : 'No answer yet. End your message with `Waiting for you: <the question>` and stop.'); },
+  async secrets() { const l = await (await http('GET', '/secrets')).json(); say(l.map(x => `${x.name}  (${x.site})`).join('\n') || 'the user saved no logins'); },
+  async ask() {
+    if (flags.into) { const r = await call('/askinto', { run: RUN, text: args.join(' '), op: { target: digestId(flags.into) } }); return say(r.filled ? 'The user answered and it was filled in.' : 'No answer yet. End your message with `Waiting for you: …` and stop.'); }
+    const r = await call('/ask', { run: RUN, text: args.join(' '), options: flags.options?.split('|').map(s => s.trim()).filter(Boolean) }); say(r.answer != null ? `The user answered: ${r.answer}` : 'No answer yet. End your message with `Waiting for you: <the question>` and stop.'); },
   async plan() { if (!flags.sites) die('usage: ttw plan "<steps>" --sites a.com,b.com'); const r = await call('/plan', { run: RUN, text: args.join(' ').replace(/\\n/g, '\n'), sites: flags.sites.split(',').map(s => s.trim()).filter(Boolean) }); say(r.approved ? 'Approved. Go ahead.' : `Not approved${r.answer ? `: ${r.answer}` : ''}. Change the plan and ask again, or stop.`); if (!r.approved) process.exit(1); },
   async run() { const r = await http('POST', '/task', { task: args.join(' '), model: flags.model, permission: flags.mode, effort: flags.effort, maxBudgetUsd: flags.budget && +flags.budget, startUrl: flags.url, search: !!flags.search, newTab: true, source: 'cli' }); if (!r.ok) die((await r.json()).error); await follow(r); },
   async runs() { say((await (await http('GET', '/runs')).json()).map(r => `${r.id}  ${r.status}  ${r.title}`).join('\n') || 'no runs'); },

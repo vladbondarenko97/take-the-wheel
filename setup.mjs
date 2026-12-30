@@ -172,7 +172,7 @@ linkTtw();
 console.log(`
 Still manual (Chrome won't let this be scripted):
   1. chrome://extensions -> Developer mode -> Load unpacked -> select "${join(HERE, 'extension')}" (already loaded: press its reload button once)
-  2. Open the Take the Wheel side panel and paste the token the runner printed (also in runner/.token). The dot turns green.
+  2. Open the Take the Wheel side panel. It pairs by itself and the dot turns green (if it asks for a token, it is in runner/.token).
   Lab mode only: run \`node setup.mjs --lab\` and install the OpenCLI extension:
      https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
 `);

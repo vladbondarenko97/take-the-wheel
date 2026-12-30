@@ -1,5 +1,5 @@
 // The runner's side of the browser bridge: queues commands for the extension's engine (which long-polls GET /bridge),
-// and holds the policy the agent can't argue with: denylisted sites, per-site approval, plan approval, upload folders.
+// and holds the policy the agent can't argue with: blocked sites, per-site approval, plan approval, upload folders.
 import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, sep } from 'node:path';
@@ -41,7 +41,7 @@ export class Bridge {
   }
 }
 
-// Sites the user chose "Always allow" for (permission mode "ask").
+// A list of sites the user keeps: "Always allow" (permission mode "ask"), and sites to stay off (empty unless they add some).
 export class Allowed {
   constructor(file) { this.file = file; try { this.list = JSON.parse(readFileSync(file, 'utf8')); } catch { this.list = []; } }
   add(h) { if (!this.list.includes(h)) { this.list.push(h); this.save(); } }
@@ -64,15 +64,20 @@ export function loadFiles(paths, dirs) {
 export const siteOf = h => h.replace(/^www\./, '');
 
 // Runs one command for a run under its permission mode. run: { id, mode: 'auto'|'ask'|'plan', sites:Set, planned, client, ask }.
-//   auto  acts anywhere except denylisted sites
+//   full  acts anywhere, no confirmations (the agent is told not to ask either)
+//   auto  acts anywhere; the agent asks before consequential steps the task didn't call for
 //   ask   the first action on each new site waits for the user's OK
 //   plan  nothing can act or navigate until the user approved a plan; then only its sites, others are asked about
-export async function perform(run, op, args, { bridge, deny, allowed, dirs }) {
+export async function perform(run, op, args, { bridge, deny, allowed, dirs, secrets }) {
   if (run.mode === 'plan' && !run.planned && (ACTS.has(op) || NAV.has(op))) throw Error('this run needs an approved plan first: `ttw plan "<what you will do, step by step>" --sites example.com,other.com`');
+  if (args?.secret) { // the value goes from the Keychain to the page; the agent never sees it, and the engine re-checks the site as it fills
+    const { url } = await bridge.send({ run: run.id, op: 'where', args: { tab: args.tab }, policy: { deny: [] } }, { client: run.client }), host = new URL(url).hostname;
+    args = { ...args, text: secrets.forHost(args.secret, host), secret: true, onHost: host };
+  }
   if (op === 'upload') args = { ...args, files: loadFiles(args.files ?? [], dirs) };
   if (op === 'open' || op === 'tabnew') if (args.url && !/^https?:\/\//i.test(args.url)) throw Error(`only http(s) URLs can be opened, got "${args.url}"`);
   for (;;) {
-    const hosts = run.mode === 'auto' ? null : [...run.sites, ...allowed.list];
+    const hosts = ['auto', 'full'].includes(run.mode) ? null : [...run.sites, ...allowed.list];
     // tabnew navigates as part of one command, so its URL is checked here rather than in the page's tab
     const host = op === 'tabnew' && args.url && new URL(args.url).hostname;
     const ok = !host || !hosts || run.mode !== 'plan' || hosts.some(d => host === d || host.endsWith('.' + d));

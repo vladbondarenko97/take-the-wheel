@@ -285,7 +285,7 @@ const ACT = {
     return { did: `typed ${JSON.stringify(a.text.slice(0, 60))}${a.enter ? ' and pressed Enter' : ''}`, at };
   },
   key: async (t, a) => { for (let i = 0; i < (a.repeat ?? 1); i++) for (const k of a.keys) await key(t, k); return { did: `pressed ${a.keys.join(' ')}${a.repeat > 1 ? ` ×${a.repeat}` : ''}` }; },
-  fill: async (t, a) => { const [r, f] = split(a.target), x = await page(t, f, 'fill', r, a.text); if (x.rich) { if (a.text) await cdp(t, 'Input.insertText', { text: a.text }); else await key(t, 'delete'); } return { did: `filled ${typeof a.target === 'string' ? a.target : `"${a.target.name}"`} with ${JSON.stringify(x.value ?? a.text.slice(0, 80))}` }; },
+  fill: async (t, a) => { const [r, f] = split(a.target), x = await page(t, f, 'fill', r, a.text); if (x.rich) { if (a.text) await cdp(t, 'Input.insertText', { text: a.text }); else await key(t, 'delete'); } return { did: `filled ${typeof a.target === 'string' ? a.target : `"${a.target.name}"`} with ${a.secret || a.hide ? 'the saved value' : JSON.stringify(x.value ?? a.text.slice(0, 80))}` }; },
   select: async (t, a) => { const [r, f] = split(a.target); return { did: `selected "${(await page(t, f, 'select', r, a.text)).value}"` }; },
   check: setCheck(true), uncheck: setCheck(false),
   upload: async (t, a) => {
@@ -362,14 +362,15 @@ const RUN = { // about the run's set of tabs, not one page
 };
 async function command({ run, op, args = {}, policy = {} }) {
   await loaded;
-  if (RUN[op]) { const blocked = args.url && inList(hostOf(args.url), policy.deny ?? []); if (blocked) throw Error(`denylisted site: ${hostOf(args.url)}`); return withNotes(run, await RUN[op](run, args)); }
+  if (RUN[op]) { const blocked = args.url && inList(hostOf(args.url), policy.deny ?? []); if (blocked) throw Error(`blocked by the user: ${hostOf(args.url)}`); return withNotes(run, await RUN[op](run, args)); }
   const act = ACT[op], f = act ?? READ[op]; if (!f) throw Error(`unknown command ${op}`);
   const t = await tabOf(run, args.tab), tab = await alive(t), url = tab.pendingUrl || tab.url || '', host = hostOf(url);
-  // Checked here, right before acting, so clicking through to a denylisted or not-yet-approved site doesn't get past it.
-  if (op !== 'open' && op !== 'back' && op !== 'where' && inList(host, policy.deny ?? [])) throw Error(`denylisted site: ${host}. Go back or stop.`);
-  if (op === 'open' && inList(hostOf(args.url), policy.deny ?? [])) throw Error(`denylisted site: ${hostOf(args.url)}`);
+  // Checked here, right before acting, so clicking through to a blocked or not-yet-approved site doesn't get past it.
+  if (op !== 'open' && op !== 'back' && op !== 'where' && inList(host, policy.deny ?? [])) throw Error(`${host} is on the user's blocked sites. Go back or stop.`);
+  if (op === 'open' && inList(hostOf(args.url), policy.deny ?? [])) throw Error(`blocked by the user: ${hostOf(args.url)}`);
   const target = op === 'open' ? hostOf(args.url) : act ? host : null;
   if (target && policy.hosts && !inList(target, policy.hosts) && (act || policy.nav)) throw Object.assign(Error(`not approved yet: ${target}`), { code: 'site', host: target });
+  if (args.onHost && args.onHost !== host) throw Error('the page changed before the saved login could be filled');
   await attach(t);
   if (!act) { if (op === 'scroll') await fx(t, 'lift'); try { return withNotes(run, await f(t, args, run), t); } finally { if (op === 'scroll') fx(t, 'drop'); } }
   runs[run].acted = Date.now(); await fx(t, 'lift');

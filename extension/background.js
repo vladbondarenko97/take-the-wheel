@@ -6,7 +6,7 @@ chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 // the alarm brings it back if Chrome stops it anyway.
 const CLIENT = crypto.randomUUID();
 chrome.storage.session.set({ client: CLIENT });
-const token = async () => (await chrome.storage.local.get('token')).token;
+const token = async () => (await chrome.storage.local.get('token')).token ?? await fetch('token.json').then(r => r.json()).then(t => (chrome.storage.local.set({ token: t }), t)).catch(() => undefined); // left there by the runner
 async function tell(path, body) {
   return fetch(RUNNER + path, { method: 'POST', headers: { authorization: `Bearer ${await token()}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
 }

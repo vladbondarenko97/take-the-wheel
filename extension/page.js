@@ -175,7 +175,7 @@ globalThis.__ttwPage ??= (() => {
     if (el.isContentEditable) { const s = getSelection(); s.selectAllChildren(el); return { rich: true }; } // engine.js types over the selection
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value);
     fire(el, 'input', 'change');
-    if (el.value !== value && el.value.replace(/\D/g, '') !== value.replace(/\D/g, '')) throw Error(`the field now holds "${clip(el.value, 80)}" instead`);
+    if (el.value !== value && el.value.replace(/\D/g, '') !== value.replace(/\D/g, '')) throw Error(secret(el) ? 'the field did not take the value' : `the field now holds "${clip(el.value, 80)}" instead`);
     return { value: secret(el) ? '(hidden)' : el.value };
   }
   function select(t, value) {
