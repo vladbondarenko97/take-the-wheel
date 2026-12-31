@@ -3,30 +3,41 @@ Copyright (c) 2026 VladHQ
 
 This is a source-available license. It is not an open source license.
 
-1. Permission. Anyone may, free of charge, use, copy, modify, merge, publish,
-distribute, sublicense and sell copies of this software and its documentation
-(the "Software"), including for commercial purposes, under the conditions below.
+1. Permission. Anyone may, free of charge, use, copy, modify and share this
+software and its documentation (the "Software"), under the conditions below.
+Using it in your own work, including at a company, is allowed.
 
 2. Credit. Every copy, substantial portion or modified version of the Software
 must include this license and the copyright notice above, and must state, where
 its users can reasonably find it, that it is based on Take the Wheel by VladHQ,
 with a link to https://github.com/vladbondarenko97/take-the-wheel.
 
-3. No machine learning training. No one may use the Software, in whole or in
+3. No selling without permission. No one may sell the Software, in whole or in
+part, modified or not, without written permission from the copyright holder
+obtained beforehand. Selling includes charging for copies or access, offering it
+as a paid or hosted service, and including it in a paid product. Permission may
+depend on a payment or donation agreed with the copyright holder. A payment or
+donation without that written permission grants nothing. To ask, open an issue at
+https://github.com/vladbondarenko97/take-the-wheel/issues.
+
+4. No machine learning training. No one may use the Software, in whole or in
 part, to train, fine-tune, distill, evaluate or otherwise develop a machine
 learning model, or collect, scrape or include it in a dataset meant for those
-purposes, or let others do so. This condition must be passed on with every copy
-and modified version.
+purposes, or let others do so.
 
-4. What condition 3 does not restrict. Running the Software with any machine
+5. What condition 4 does not restrict. Running the Software with any machine
 learning model, and having an AI system read, write or change the Software on
 behalf of someone who is using or modifying it under this license, are allowed,
 as long as the Software is not kept for training.
 
-5. Termination. Permission under this license ends automatically for anyone who
+6. Passing it on. Everyone who receives a copy or modified version receives it
+under this same license. No one may remove its conditions or offer the Software
+under other terms without written permission from the copyright holder.
+
+7. Termination. Permission under this license ends automatically for anyone who
 breaks its conditions.
 
-6. Reservation. The copyright holder reserves all rights not granted here,
+8. Reservation. The copyright holder reserves all rights not granted here,
 including against text and data mining to the extent the law allows such a
 reservation. Nothing in this license limits rights the law gives regardless of
 permission.

@@ -271,4 +271,4 @@ OS sandbox for the agent process · screenshots inside recorded workflows · net
 
 ## License
 
-Free to use, change and sell, with credit. Not for training machine learning models. Source-available, not open source: see [LICENSE](LICENSE).
+Free to use, change and share, with credit. Not for training machine learning models. **Selling it, or anything built on it, needs my permission first:** [open an issue](https://github.com/vladbondarenko97/take-the-wheel/issues) and we'll agree on a payment or donation. Source-available, not open source: see [LICENSE](LICENSE).
