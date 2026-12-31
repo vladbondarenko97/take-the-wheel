@@ -11,6 +11,7 @@ import { tap, stats, emit } from './telemetry.mjs';
 import { APPROVED, region, check as bedrockCheck } from './bedrock.mjs';
 import { Bridge, Allowed, perform } from './browser.mjs';
 import { Secrets } from './secrets.mjs';
+import { serve } from './openai.mjs';
 import { Store, nextRun, REPEATS, expand, slug, stepLine } from './library.mjs';
 import { wordLimit, countWords, stripMeta } from './writing.mjs';
 
@@ -66,25 +67,32 @@ const ENV = { ...process.env, PATH: `${join(HERE, 'bin')}${delimiter}${process.e
 for (const k of Object.keys(ENV)) if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || k.startsWith('CLAUDE_CODE_')) delete ENV[k];
 const guard = (allowed, ttwActs) => guardArgs(allowed, { shots: SHOTS, files: FILES, denySites: blocked.list, ttwActs }); // guard.mjs explains why --allowedTools alone isn't enough
 const secrets = new Secrets(join(HOME, 'secrets.json'), process.env.TTW_HOME ? `take-the-wheel-${process.env.TTW_PORT}` : undefined);
-const custom = new Store(join(HOME, 'endpoint.json')); // one entry { id: 'main', url, model }; its key is the secret `_endpoint`
-// Which backend the agent's claude runs on: the user's Claude Code login, Amazon Bedrock with an approved model, or `custom`: an
-// Anthropic API key, or any server that speaks the Anthropic Messages API (OpenRouter, LiteLLM, vLLM, oMLX …) with any model.
+// The user's own model providers: { id, name, url, model, api: 'anthropic' | 'openai', models }; each key is the secret `_p_<id>`.
+const providers = new Store(join(HOME, 'providers.json')), keyOf = id => secrets.read('_p_' + id) ?? '';
+const LLM_KEY = randomBytes(16).toString('hex'); // lets the agent's claude use our translator (openai.mjs) and nothing else here
+// "api.example.com", ".../v1" and ".../v1/chat/completions" all mean the same server; nothing at all means Anthropic's.
+const baseOf = u => { u = String(u ?? '').trim().replace(/\/+$/, '').replace(/\/(chat\/completions|messages|models)$/, ''); if (!u) return 'https://api.anthropic.com/v1'; if (!/^https?:\/\//i.test(u)) u = (/^(localhost|127\.|10\.|192\.168\.|100\.|[\w-]+(:|\/|$))/.test(u) ? 'http://' : 'https://') + u; new URL(u); return /\/v\d/.test(u) ? u : u + '/v1'; };
+// Which backend the agent's claude runs on: the user's Claude Code login, Amazon Bedrock with an approved model, or one of `providers`.
 // model 'local' = the oMLX vision model itself as the agent (oMLX also serves the Anthropic API), so only one model is ever loaded.
 const modelFor = (provider, model, vision = visionCfg()) => {
-  if (model === 'local') return { model: vision.model, local: true, env: {
+  if (model === 'local' && ['claude', 'bedrock', undefined].includes(provider)) return { model: vision.model, local: true, env: {
     ANTHROPIC_BASE_URL: vision.url.replace(/\/v1$/, ''), ANTHROPIC_AUTH_TOKEN: VISION_KEY || 'none', ANTHROPIC_API_KEY: '',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', API_TIMEOUT_MS: '600000',
     // No thinking: the chat template drops old thinking from the history, so it never matches oMLX's prefix
     // cache and every turn re-read the whole conversation (23 s -> 130 s per step on a quiz). Off, the cache grows each turn.
     MAX_THINKING_TOKENS: '0' } };
   const alias = ['sonnet', 'opus'].includes(model) ? model : 'haiku';
-  if (provider === 'custom') {
-    const c = custom.list[0] ?? {}, key = secrets.read('_endpoint') ?? '', id = c.model || alias; if (!c.url && !key) throw Error('add an API key or a server address in ⚙ first');
-    return { model: id, custom: !!c.url, env: { ANTHROPIC_API_KEY: key, ...(c.url ? { ANTHROPIC_BASE_URL: c.url, ANTHROPIC_AUTH_TOKEN: key || 'none', API_TIMEOUT_MS: '600000', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } : {}),
-      ...(c.model ? { ANTHROPIC_DEFAULT_HAIKU_MODEL: id, ANTHROPIC_DEFAULT_SONNET_MODEL: id, ANTHROPIC_DEFAULT_OPUS_MODEL: id } : {}) } };
+  if (provider && !['claude', 'bedrock'].includes(provider)) {
+    const c = providers.list.find(p => p.id === provider); if (!c) throw Error('that model provider was deleted: choose another one in ⚙'); if (!c.model) throw Error(`choose a model for ${c.name} first`);
+    const id = c.model, oa = c.api === 'openai', key = oa ? LLM_KEY : keyOf(c.id), base = oa ? `http://127.0.0.1:${PORT}/llm/${c.id}` : baseOf(c.url).replace(/\/v1$/, '');
+    return { model: id, custom: base !== 'https://api.anthropic.com', name: c.name, env: { ANTHROPIC_API_KEY: key, ANTHROPIC_BASE_URL: base, ...(base === 'https://api.anthropic.com' ? {} : { ANTHROPIC_AUTH_TOKEN: key || 'none', API_TIMEOUT_MS: '600000', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8192' }),
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: id, ANTHROPIC_DEFAULT_SONNET_MODEL: id, ANTHROPIC_DEFAULT_OPUS_MODEL: id } };
   }
   return provider === 'bedrock' ? { model: APPROVED[alias], env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: region() } } : { model: alias, env: {} };
 };
+
+// claude prices every model like one of Anthropic's. On another server that number is wrong, so it neither caps nor counts a run there.
+const budget = (m, usd, fallback) => m.custom ? [] : ['--max-budget-usd', String(Number(usd) || fallback)];
 
 // ---- runs
 const bridge = new Bridge(), allowed = new Allowed(join(HOME, 'allowed-sites.json')), blocked = new Allowed(join(HOME, 'blocked-sites.json'));
@@ -96,7 +104,7 @@ function newRun(kind, body, meta) {
   const run = { id: randomBytes(6).toString('hex'), kind, title: String(body.title || body.task).slice(0, 80), convo: body.convo, source: body.source ?? 'panel', startedAt: Date.now(), status: 'running',
     events: [], subs: new Set(), child: null, client: body.client, mode: ['ask', 'plan', 'full'].includes(body.permission) ? body.permission : 'auto', sites: new Set(), planned: false, settings: body.settings };
   const send = tap(meta, ev => { ev = { ...ev, seq: run.events.length }; run.events.push(ev); if (ev.kind === 'session') run.sessionId = ev.id; for (const s of run.subs) s.write(`data: ${JSON.stringify(ev)}\n\n`); });
-  run.send = ev => { if (run.status !== 'running') return; if (ev.kind === 'done') run.result = ev; send(ev); };
+  run.send = ev => { if (run.status !== 'running') return; if (ev.kind === 'done' && run.unpriced) ev = { ...ev, cost: 0, unpriced: true }; if (ev.kind === 'done') run.result = ev; send(ev); };
   run.ask = ({ text, options = [], secret }) => new Promise(resolve => {
     const id = randomBytes(6).toString('hex'); if (run.status !== 'running') return resolve(null);
     const t = setTimeout(() => settle(null), ASK_MS), settle = answer => { clearTimeout(t); asks.delete(id); run.send({ kind: 'answered', id, answer: secret && answer != null ? '(hidden)' : answer }); resolve(answer); };
@@ -144,6 +152,7 @@ const unbind = async () => { for (const s of LAB_SESSIONS) await sh('opencli', [
 const denied = url => deniedHost(url, blocked.list);
 const json = (res, code, body) => { if (res.headersSent) return res.end(JSON.stringify(body)); res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
 const clip = (s, n = 300) => (s = String(s ?? '')).length > n ? s.slice(0, n) + '…' : s;
+const k0 = (s, key) => key ? String(s).replaceAll(key, '•••') : s; // some servers repeat the key in their error
 const readBody = req => new Promise(r => { let b = ''; req.on('data', c => b += c); req.on('end', () => { try { r(JSON.parse(b || '{}')); } catch { r({}); } }); });
 
 // Human-readable steps (Comet-style), derived from the agent's commands and ttw digests at no extra token cost.
@@ -258,7 +267,7 @@ async function startTask(body, run) {
   const said = finishText ?? task, allowFinish = /\b(submit|finish|turn (it )?in|hand (it )?in)\b/i.test(said) && !/\b(don'?t|do not|never|without|not)\b[^.]{0,25}\b(submit|finish)/i.test(said);
   const m = modelFor(provider, model, vision), send = run.send;
   if (provider === 'bedrock' || m.local || m.custom) search = false; // WebSearch is an Anthropic server tool: not on Bedrock, oMLX or a custom server
-  send({ kind: 'start', text: `${m.local ? m.model : model}${provider === 'bedrock' && !m.local ? ' (Bedrock)' : ''} · ${effort} effort · search ${search ? 'on' : 'off'}${!useVision ? ' · vision off' : ''}${lab ? ' · lab mode' : ''}${lab && localVision ? ' · local vision' : ''}${run.mode !== 'auto' ? ` · ${{ ask: 'asks per site', plan: 'plan first', full: 'full autonomy' }[run.mode]}` : ''} · $${maxBudgetUsd} cap` });
+  send({ kind: 'start', text: `${m.name ? `${m.name}: ${m.model}` : m.local ? m.model : model}${provider === 'bedrock' && !m.local ? ' (Bedrock)' : ''} · ${effort} effort · search ${search ? 'on' : 'off'}${!useVision ? ' · vision off' : ''}${lab ? ' · lab mode' : ''}${lab && localVision ? ' · local vision' : ''}${run.mode !== 'auto' ? ` · ${{ ask: 'asks per site', plan: 'plan first', full: 'full autonomy' }[run.mode]}` : ''} · ${run.unpriced ? 'cost not tracked' : `$${maxBudgetUsd} cap`}` });
   if (search) task = `SEARCH MODE is on. ${task}`;
   let tab;
   if (lab) tab = 'Sessions "instructions" and "vm" are already bound to their tabs.'; // the panel bound them: only the extension can focus tabs
@@ -281,7 +290,7 @@ async function startTask(body, run) {
     '--model', m.model, '--effort', effort,
     '--system-prompt', (lab ? PROMPT_LAB : PROMPT) + (m.local ? LOCAL_TOOL_NOTE : ''), '--tools', tools,
     ...g.args,
-    '--permission-mode', 'dontAsk', '--max-turns', '100', '--max-budget-usd', String(Number(maxBudgetUsd) || 0.5),
+    '--permission-mode', 'dontAsk', '--max-turns', '100', ...budget(m, maxBudgetUsd, 0.5),
     '--system-prompt-snapshot', 'off', // follow-ups use the current prompt, not the one recorded when the conversation began
     '--strict-mcp-config', '--disable-slash-commands', // no MCP connectors or skills: the agent uses neither, and they cost tokens every turn
     '--output-format', 'stream-json', '--verbose'],
@@ -313,7 +322,7 @@ function spawnClaudeCollect({ wrapped, provider, model, effort, systemPrompt, to
       '--model', m.model, '--effort', effort,
       '--system-prompt', systemPrompt + (m.local && tools ? LOCAL_TOOL_NOTE : ''), '--tools', tools,
       ...g.args,
-      '--permission-mode', 'dontAsk', '--max-turns', '30', '--max-budget-usd', String(Number(maxBudgetUsd) || 0.15),
+      '--permission-mode', 'dontAsk', '--max-turns', '30', ...budget(m, maxBudgetUsd, 0.15),
       '--system-prompt-snapshot', 'off',
       '--strict-mcp-config', '--disable-slash-commands', // same as startTask: no MCP connectors/skills in agent runs
       '--output-format', 'stream-json', '--verbose'],
@@ -349,7 +358,7 @@ async function runWriting({ task, provider = 'claude', model = 'haiku', effort =
   const st = { labels: {}, q: '' };
   const quiet = ev => ev.kind !== 'text' && ev.kind !== 'done' && send(ev); // only the checked final text reaches the log
   const limit = wordLimit(task);
-  send({ kind: 'start', text: `${m.local ? m.model : model} · ${effort} effort · writing only${limit ? ` · ${limit}-word limit` : ''} · $${budget} cap` });
+  send({ kind: 'start', text: `${m.local ? m.model : model} · ${effort} effort · writing only${limit ? ` · ${limit}-word limit` : ''} · ${run.unpriced ? 'cost not tracked' : `$${budget} cap`}` });
   send({ kind: 'step', text: '✍ Writing…' });
   const common = { provider, model, effort, systemPrompt: PROMPT_WRITING, tools: '', allowedTools: [], env: visionEnvFor(vision), send: quiet, st, run };
   const r = await spawnClaudeCollect({ ...common, wrapped: task, sessionId, maxBudgetUsd: budget });
@@ -384,7 +393,7 @@ async function runPlanTask(body, run) {
   const visionEnv = { ...visionEnvFor(vision) };
   const send = run.send;
   const st = { labels: {}, q: '' };
-  send({ kind: 'start', text: `${model} · ${effort} effort · plan mode${!useVision ? ' · vision off' : ''}${localVision ? ' · local vision' : ''} · $${maxBudgetUsd} cap` });
+  send({ kind: 'start', text: `${model} · ${effort} effort · plan mode${!useVision ? ' · vision off' : ''}${localVision ? ' · local vision' : ''} · ${run.unpriced ? 'cost not tracked' : `$${maxBudgetUsd} cap`}` });
 
   let planRun; // assigned below; `fallback` is only ever called after that assignment runs
   async function fallback(failure) {
@@ -464,6 +473,7 @@ function launch(body) {
   const { task, shortcut } = expand(body.task.trim(), shortcuts.list);
   const kind = body.writing ? 'writing' : body.labPlan ? 'plan' : body.lab ? 'lab' : 'task', vision = visionCfg(body);
   const run = newRun(kind, body, { mode: kind === 'plan' || kind === 'lab' || kind === 'writing' ? kind : 'task', provider: body.provider ?? 'claude', model: modelFor(body.provider, body.model ?? 'haiku', vision).model, effort: body.effort ?? 'low', resume: !!body.sessionId });
+  run.unpriced = !!modelFor(body.provider, body.model ?? 'haiku', vision).custom;
   const full = { ...body, task, allowFinish: body.task + (shortcut ? ' ' + shortcut.prompt : ''), startUrl: body.startUrl || shortcut?.url };
   const go = kind === 'writing' ? runWriting : kind === 'plan' ? runPlanTask : startTask;
   Promise.resolve(go(full, run)).catch(e => { run.send({ kind: 'done', text: e.message, error: true, subtype: 'error', cost: 0, turns: 0 }); finish(run, 1); });
@@ -530,13 +540,32 @@ const ROUTES = {
   'POST /blocked': ({ site }) => { const h = String(site).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').replace(/^(\*\.|www\.)/, ''); if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*$/.test(h)) throw Error('type a site like example.com'); blocked.add(h); return blocked.list; },
   'GET /secrets': () => secrets.list(),
   'POST /secrets': ({ name, site, value }) => { const h = String(site ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').replace(/^www\./, ''); if (!h || String(name).startsWith('_')) throw Error('a saved login needs a name and its site'); secrets.set(name, h, value); return secrets.list(); },
-  'GET /endpoint': () => ({ url: custom.list[0]?.url ?? '', model: custom.list[0]?.model ?? '', hasKey: !!secrets.items._endpoint }),
-  'POST /endpoint': async ({ url = '', model = '', key }) => { // saves it, then makes one tiny request so a typo shows up now
-    url = url.trim().replace(/\/+$/, '').replace(/\/v1(\/messages)?$/, ''); if (url && !/^https?:\/\//i.test(url)) url = 'http://' + url;
-    if (key) secrets.set('_endpoint', '', key); custom.put({ id: 'main', url, model: model.trim() });
-    const m = modelFor('custom', 'haiku'), k = m.env.ANTHROPIC_API_KEY, id = model.trim() || 'claude-haiku-4-5';
-    const r = await fetch(`${url || 'https://api.anthropic.com'}/v1/messages`, { method: 'POST', signal: AbortSignal.timeout(60000), headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': k, ...(url ? { authorization: `Bearer ${k}` } : {}) }, body: JSON.stringify({ model: id, max_tokens: 16, messages: [{ role: 'user', content: 'Say OK' }] }) }).catch(e => ({ ok: false, text: () => String(e.cause?.message ?? e.message) }));
-    return { ok: r.ok, model: id, detail: r.ok ? '' : clip(await r.text(), 300) };
+  'GET /providers': () => providers.list.map(p => ({ ...p, hasKey: !!secrets.items['_p_' + p.id] })),
+  // Saves a provider (a new one without id; only the fields given change). With `test` it also lists the server's models, finds out
+  // which API it speaks and makes one tiny request, so a typo shows up now.
+  'POST /providers': async ({ id, name, url, model, key, test }) => {
+    const old = providers.list.find(p => p.id === id); if (id && !old) throw Error('no such provider');
+    if (!old && !name?.trim()) throw Error('give it a name'); if (name != null && providers.list.some(p => p.id !== id && p.name.toLowerCase() === name.trim().toLowerCase())) throw Error('another provider has that name');
+    if (url != null) baseOf(url);
+    let p = providers.put({ ...(id ? { id } : { model: '', url: '', api: 'openai', models: [] }), ...(name?.trim() ? { name: name.trim().slice(0, 40) } : {}), ...(url != null ? { url: url.trim() } : {}), ...(model != null ? { model: model.trim() } : {}) });
+    if (key?.trim()) secrets.set('_p_' + p.id, '', key.trim());
+    let ok, detail = '';
+    if (test) {
+      const base = baseOf(p.url), k = keyOf(p.id), headers = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...(k ? { 'x-api-key': k, ...(p.url ? { authorization: `Bearer ${k}` } : {}) } : {}) };
+      const get = async (path, body) => { try { const r = await fetch(base + path, { method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(90000) }); return { status: r.status, ok: r.ok, text: await r.text() }; } catch (e) { return { status: 0, ok: false, text: e.cause?.message ?? e.message }; } };
+      const l = await get('/models'); let models = p.models ?? []; try { if (l.ok) models = JSON.parse(l.text).data.map(m => m.id).sort((a, b) => a.localeCompare(b)); } catch {}
+      if (!p.model && models.length === 1) p.model = models[0];
+      let api = p.api; ok = false;
+      if (!p.model) detail = models.length ? `${models.length} models found: choose one` : l.ok ? 'type a model id' : l.text;
+      else {
+        const ask = { model: p.model, max_tokens: 16, messages: [{ role: 'user', content: 'Say OK' }] }, isMsg = r => { try { return JSON.parse(r.text).type === 'message'; } catch { return false; } };
+        let r = await get('/messages', ask); if (r.ok && isMsg(r)) { api = 'anthropic'; ok = true; }
+        else if (r.status && p.url) { const c = await get('/chat/completions', ask), retry = !c.ok && /max_completion_tokens/.test(c.text) ? await get('/chat/completions', { model: p.model, messages: ask.messages }) : c; if (retry.ok) { api = 'openai'; ok = true; } else if (retry.status !== 404 || r.status === 404) r = retry; }
+        if (!ok) detail = r.text || `HTTP ${r.status}`;
+      }
+      p = providers.put({ id: p.id, api, models, model: p.model });
+    }
+    return { ...p, hasKey: !!secrets.items['_p_' + p.id], ok, detail: clip(k0(detail, keyOf(p.id)), 300) };
   },
   'POST /files': ({ name, data }) => { const f = `${randomBytes(3).toString('hex')}-${basename(String(name)).replace(/[^\w. ()-]/g, '_').slice(-80)}`; writeFileSync(join(FILES, f), Buffer.from(String(data), 'base64')); return { file: f }; },
   'POST /lab/bind': async ({ session }) => {
@@ -563,6 +592,8 @@ const ROUTES = {
 http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   if (origin && !origin.startsWith('chrome-extension://')) return json(res, 403, { error: 'bad origin' });
+  const llm = req.method === 'POST' && req.url.match(/^\/llm\/([\w-]+)\/v1\/messages(\/count_tokens)?(\?|$)/); // the agent's claude, on an OpenAI-style provider
+  if (llm) { const p = providers.list.find(p => p.id === llm[1]); if (req.headers['x-api-key'] !== LLM_KEY && req.headers.authorization !== `Bearer ${LLM_KEY}` || origin) return json(res, 401, { error: 'bad key' }); if (!p) return json(res, 404, { error: 'no such provider' }); const body = await readBody(req); return serve(req, res, body, { base: baseOf(p.url), key: keyOf(p.id), model: body.model }); }
   if (req.headers.authorization !== `Bearer ${TOKEN}`) return json(res, 401, { error: 'bad token' });
   const url = new URL(req.url, 'http://x'), path = url.pathname, key = `${req.method} ${path}`; let m;
   if (key === 'GET /bridge') return bridge.poll(url.searchParams.get('client') ?? '', res);
@@ -581,7 +612,7 @@ http.createServer(async (req, res) => {
       return watch(res, launch({ ...body, labPlan: key === 'POST /lab/plan' }));
     }
     if ((m = key.match(/^POST \/schedules\/([\w-]+)\/run$/))) { const s = schedules.list.find(s => s.id === m[1]); if (!s) throw Error('no such schedule'); return json(res, 200, { run: (await runSchedule(s)).id }); }
-    if ((m = key.match(/^DELETE \/(shortcuts|schedules|allowed|blocked|secrets)\/(.+)$/))) { const id = decodeURIComponent(m[2]); m[1] === 'allowed' ? allowed.remove(id) : m[1] === 'blocked' ? blocked.remove(id) : m[1] === 'secrets' ? secrets.del(id) : (m[1] === 'shortcuts' ? shortcuts : schedules).del(id); return json(res, 200, {}); }
+    if ((m = key.match(/^DELETE \/(shortcuts|schedules|allowed|blocked|secrets|providers)\/(.+)$/))) { const id = decodeURIComponent(m[2]); m[1] === 'allowed' ? allowed.remove(id) : m[1] === 'blocked' ? blocked.remove(id) : m[1] === 'secrets' ? secrets.del(id) : m[1] === 'providers' ? (providers.del(id), secrets.del('_p_' + id)) : (m[1] === 'shortcuts' ? shortcuts : schedules).del(id); return json(res, 200, {}); }
     if (!ROUTES[key]) return json(res, 404, { error: 'not found' });
     json(res, 200, await ROUTES[key](body, url) ?? {});
   } catch (e) { json(res, 422, { error: e.message, code: e.code }); }

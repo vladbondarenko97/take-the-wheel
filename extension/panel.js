@@ -136,9 +136,9 @@ const show = {
     if (e.text) log(c, e.text, cls);
     // claude reports cost cumulatively over a resumed session; show this run's share and the conversation total.
     const total = e.cost ?? 0, prev = c.cost ?? 0, run = total >= prev ? total - prev : total;
-    c.cost = total;
+    if (!e.unpriced) c.cost = total;
     // On the local model this is still claude's API-equivalent estimate: what the run would have cost on Claude.
-    const price = `$${run.toFixed(3)} est.` + (prev ? ` (conversation $${total.toFixed(3)})` : '');
+    const price = e.unpriced ? 'cost not tracked' : `$${run.toFixed(3)} est.` + (prev ? ` (conversation $${total.toFixed(3)})` : '');
     const words = e.words != null ? `, ${e.words}${e.limit ? `/${e.limit}` : ''} words` : ''; // writing mode's code check
     if (c.stopping) log(c, `■ stopped by request — ${price}, ${e.turns} turns`, 'step');
     else log(c, `${e.error ? '✗' : '✓'} ${e.subtype === 'success' ? 'done' : e.subtype} — ${price}, ${e.turns} turns${words}`, e.error ? 'err' : 'done');
@@ -286,10 +286,30 @@ async function loadStats() {
 }
 $('statsBtn').onclick = () => { $('stats').hidden = !$('stats').hidden; if (!$('stats').hidden) loadStats(); };
 $('gear').onclick = () => { $('settings').hidden = $('visionSettings').hidden = $('siteSettings').hidden = $('providerSettings').hidden = !$('settings').hidden; };
-// WebSearch is an Anthropic server tool: none on Bedrock or a local (oMLX) model, so the box is greyed out there.
-const applyProvider = () => { const b = $('provider').value === 'bedrock' || $('model').value === 'local'; $('search').disabled = b; $('endpointForm').hidden = $('provider').value !== 'custom'; $('bedrockTest').hidden = $('provider').value !== 'bedrock'; if (b) $('search').checked = false; };
-chrome.storage.local.get('provider', s => { $('provider').value = s.provider || 'claude'; applyProvider(); });
-$('provider').onchange = () => { chrome.storage.local.set({ provider: $('provider').value }); applyProvider(); };
+// The user's own providers (kept by the runner, keys in the Keychain) sit next to the two built-in ones. '' in the form = a new one.
+let provs = [], editing = null;
+const prov = () => provs.find(p => p.id === $('provider').value);
+// WebSearch is an Anthropic server tool: none on Bedrock, a local (oMLX) model or another server, so the box is greyed out there.
+const applyProvider = () => {
+  const p = prov(), b = !!p || $('provider').value === 'bedrock' || $('model').value === 'local'; $('search').disabled = b; if (b) $('search').checked = false;
+  $('bedrockTest').hidden = $('provider').value !== 'bedrock'; $('bedrockResult').textContent = '';
+  $('model').hidden = !!p; $('pmodel').hidden = !p; $('budget').disabled = !!p?.url; $('budget').title = p?.url ? 'The prices of this provider are not known here, so there is no cap' : '';
+  if (p) { $('pmodel').replaceChildren(...[...new Set([p.model, ...p.models ?? []])].map(m => new Option(m || 'choose a model', m))); $('pmodel').value = p.model; }
+};
+const editProvider = p => { // fills the form: a saved provider, a new one ({}), or null to hide it
+  editing = p; $('endpointForm').hidden = !p; if (!p) return;
+  $('epName').value = p.name ?? ''; $('epUrl').value = p.url ?? ''; $('epModel').value = p.model ?? ''; $('epKey').value = ''; $('epKey').placeholder = p.hasKey ? 'API key (saved; type to replace)' : 'API key'; $('epDelete').textContent = p.id ? 'Delete' : 'Cancel'; $('epResult').textContent = '';
+  $('epModels').replaceChildren(...(p.models ?? []).map(m => new Option(m)));
+};
+async function loadProviders(pick) {
+  provs = await api('GET', '/providers').catch(() => provs); const want = pick ?? (await chrome.storage.local.get('provider')).provider ?? 'claude';
+  $('provider').replaceChildren(new Option('Claude Code login', 'claude'), new Option('AWS Bedrock', 'bedrock'), ...provs.map(p => new Option(p.name, p.id)));
+  $('provider').value = want; if (!$('provider').value) $('provider').value = 'claude';
+  if (pick) chrome.storage.local.set({ provider: pick }); applyProvider();
+}
+$('provider').onchange = () => { chrome.storage.local.set({ provider: $('provider').value }); applyProvider(); editProvider(prov() ?? null); };
+$('provAdd').onclick = () => { editProvider({}); $('epName').focus(); };
+$('pmodel').onchange = async () => { const p = prov(); if (!p) return; p.model = $('pmodel').value; try { await api('POST', '/providers', { id: p.id, model: p.model }); } catch (e) { log(cur(), '✗ ' + e.message, 'err'); } if (editing?.id === p.id) { $('epModel').value = p.model; $('epResult').textContent = ''; } };
 $('bedrockTest').onclick = async () => {
   const out = $('bedrockResult'); out.className = ''; out.textContent = 'testing…'; $('bedrockTest').disabled = true;
   try {

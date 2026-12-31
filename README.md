@@ -24,13 +24,13 @@ Checked against version 1.0.126 of the extension.
 
 | | Take the Wheel | Claude in Chrome |
 |---|---|---|
-| **Models** | Claude, Amazon Bedrock, an API key, or any server that speaks the Anthropic Messages API | Claude |
+| **Models** | Claude, Amazon Bedrock, an API key, or any server that speaks OpenAI's or Anthropic's API | Claude |
 | **Which sites it may use** | You decide. Nothing is blocked unless you block it | Each site is checked with Anthropic's server; some can't be allowed |
 | **Prompt, tools and features** | Files in this repo. They change when you change them | Partly set by remote feature flags |
 | **Page scripts** | Return what the page returned | Cookies, tokens and similar strings are filtered out |
 | **Autonomy** | Per site, plan first, act without asking, or full autonomy | Ask before acting, or act without asking |
 | **Recorded workflows** | Replay without a model, at no cost | Replayed by the model |
-| **Spending** | A cap per run, and the cost of each one | Your plan's limits |
+| **Spending** | A cap per run, and the cost of each one (Claude models) | Your plan's limits |
 | **Google Meet notes, Cowork view, organization policies** | No | Yes |
 | **Install** | Load unpacked, plus a local runner | Chrome Web Store |
 
@@ -176,7 +176,9 @@ Lab mode only: `node setup.mjs --lab` installs OpenCLI, and its extension comes 
 
 ### Other models
 
-⚙ → **Model provider** → **API key or own server**. Leave the address empty to use an Anthropic API key, or enter any server that speaks the Anthropic Messages API (OpenRouter, LiteLLM, vLLM, oMLX) with a model id. **Save and test** makes one small request so mistakes show up right away. Pick a model that is good at tool use; web search is off on other servers.
+⚙ → **Model provider** → **+ Add**: a name, the server's address and your API key. It works with any server that speaks OpenAI's or Anthropic's API (OpenAI, OpenRouter, Groq, DeepSeek, Arli AI, Ollama, LM Studio, vLLM, LiteLLM …); leave the address empty for an Anthropic API key. **Save and test** finds out which API it is, loads the list of models and makes one small request, so mistakes show up right away.
+
+Add as many as you like, and rename, edit or delete them there. The model menu next to the task box switches between the models of the chosen provider. Keys are kept in the Keychain. Pick a model that is good at tool use. If a model can't see pictures, the agent is told to read the page as text. Web search is off on other servers, and there is no cost estimate or spending cap, because their prices aren't known here.
 
 ## Using it
 

@@ -127,7 +127,18 @@ const drawSites = async () => { try { chipList('blockedList', 'Blocked: ', (awai
 const submit = (form, f, msg) => { $(form).onsubmit = async e => { e.preventDefault(); $(msg).textContent = '…'; try { $(msg).textContent = await f() ?? ''; } catch (err) { $(msg).textContent = '✗ ' + err.message; } }; };
 submit('blockForm', async () => { await api('POST', '/blocked', { site: $('blockIn').value }); $('blockForm').reset(); drawSites(); }, 'siteMsg');
 submit('secretForm', async () => { await api('POST', '/secrets', { name: $('seName').value.trim(), site: $('seSite').value, value: $('seValue').value }); $('secretForm').reset(); drawSites(); }, 'siteMsg');
-submit('endpointForm', async () => { const r = await api('POST', '/endpoint', { url: $('epUrl').value, model: $('epModel').value, key: $('epKey').value || undefined }); $('epKey').value = ''; return r.ok ? `✓ ${r.model} answered` : `✗ saved, but the test failed: ${r.detail}`; }, 'epResult');
-$('gear').addEventListener('click', () => { $('shorts').hidden = $('sched').hidden = true; drawAllowed(); drawSites(); api('GET', '/endpoint').then(e => { $('epUrl').value = e.url; $('epModel').value = e.model; $('epKey').placeholder = e.hasKey ? 'API key (saved; type to replace)' : 'API key'; }, () => {}); });
+submit('endpointForm', async () => {
+  $('epResult').textContent = 'testing… (a slow server can take a minute)';
+  const r = await api('POST', '/providers', { id: editing.id, name: $('epName').value, url: $('epUrl').value, model: $('epModel').value, key: $('epKey').value || undefined, test: true });
+  await loadProviders(r.id); editProvider(prov());
+  return r.ok ? `✓ ${r.model} answered` : !r.model && r.models.length ? `${r.detail} in the Model box` : `✗ saved, but the test failed: ${r.detail}`;
+}, 'epResult');
+let sure; $('epDelete').onclick = async () => {
+  if (!editing.id) return editProvider(prov() ?? null);
+  if (sure !== editing.id) { sure = editing.id; $('epDelete').textContent = 'Delete it and its key?'; return; }
+  sure = null; try { await api('DELETE', `/providers/${editing.id}`); await loadProviders('claude'); editProvider(null); } catch (e) { $('epResult').textContent = '✗ ' + e.message; }
+};
+$('gear').addEventListener('click', () => { $('shorts').hidden = $('sched').hidden = true; drawAllowed(); drawSites(); sure = null; loadProviders().then(() => { if (!editing || editing.id) editProvider(prov() ?? null); }); });
+loadProviders();
 function prefill(t) { chrome.storage.session.remove('prefill'); $('task').value = t; $('task').focus(); }
 chrome.storage.session.get('prefill').then(s => s.prefill && prefill(s.prefill));

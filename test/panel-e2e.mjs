@@ -92,7 +92,28 @@ const seen = []; const llm = http.createServer((q, r) => { let b = ''; q.on('dat
   if (!j.stream) { r.writeHead(200, { 'content-type': 'application/json' }); return r.end(JSON.stringify({ ...m, content: [{ type: 'text', text }], stop_reason: 'end_turn' })); }
   r.writeHead(200, { 'content-type': 'text/event-stream' }); for (const e of [{ type: 'message_start', message: m }, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } }, { type: 'message_stop' }]) r.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`); r.end();
 }); }); await new Promise(r => llm.listen(0, '127.0.0.1', r));
-await panel.js(`document.getElementById('gear').click(); document.getElementById('provider').value = 'custom'; applyProvider(); document.getElementById('epUrl').value = '127.0.0.1:${llm.address().port}/v1'; document.getElementById('epModel').value = 'acme/any-model'; document.getElementById('epKey').value = 'k-123'; document.getElementById('endpointForm').requestSubmit()`);
-ok('endpoint saved and tested', await until(() => panel.js(`document.getElementById('epResult').textContent`).then(t => t.length > 1 && t)), /✓ acme\/any-model answered/); await shot('/tmp/ttw-panel-5.png'); await panel.js(`document.getElementById('gear').click(); newConvo()`);
-await go('Say hello.'); await idle(); ok('a run on another model', await logText(), /Hello from another model/); ok('… with its key and model id', seen.join('\n'), /^(\/v1\/messages\S* (Bearer )?k-123 acme\/any-model\n?)+$/); llm.close(); await api('/secrets/_endpoint', undefined, 'DELETE');
+const fill = o => panel.js(`(() => { for (const [k, v] of Object.entries(${JSON.stringify(o)})) document.getElementById(k).value = v; document.getElementById('endpointForm').requestSubmit(); })()`), result = re => until(() => panel.js(`document.getElementById('epResult').textContent`).then(t => re.test(t) && t), 30000);
+await panel.js(`document.getElementById('gear').click(); document.getElementById('provAdd').click()`);
+await fill({ epName: 'Acme', epUrl: `127.0.0.1:${llm.address().port}/v1`, epModel: 'acme/any-model', epKey: 'k-123' });
+ok('provider added and tested', await result(/✓/), /✓ acme\/any-model answered/); await shot('/tmp/ttw-panel-5.png'); await panel.js(`document.getElementById('gear').click(); newConvo()`); seen.length = 0;
+await go('Say hello.'); await idle(); ok('a run on another model', await logText(), /Hello from another model/); ok('… with its key and model id', seen.join('\n'), /^(\/v1\/messages\S* (Bearer )?k-123 acme\/any-model\n?)+$/); llm.close();
+
+// 9. an OpenAI-style server that drives the browser, then edit, rename, switch model, delete
+const calls = []; const oa = http.createServer((q, r) => { let b = ''; q.on('data', d => b += d); q.on('end', () => {
+  if (q.headers.authorization !== 'Bearer oa-key') { r.writeHead(401); return r.end('bad key'); } if (q.url === '/v1/models') return r.end(JSON.stringify({ data: [{ id: 'flash' }, { id: 'pro' }] })); if (q.url !== '/v1/chat/completions') { r.writeHead(404); return r.end('Cannot POST ' + q.url); }
+  const j = JSON.parse(b); calls.push(j); if (!j.stream) return r.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+  const tool = j.messages.findLast(m => m.role === 'tool'), delta = !j.tools?.length || tool ? { content: 'I read: ' + (tool?.content ?? '').slice(0, 200) } : { tool_calls: [{ index: 0, id: 'c1', function: { name: 'Bash', arguments: '{"command":"ttw text"}' } }] };
+  r.end([{ choices: [{ index: 0, delta, finish_reason: delta.content ? 'stop' : 'tool_calls' }] }, { choices: [], usage: { prompt_tokens: 9, completion_tokens: 3 } }].map(x => `data: ${JSON.stringify(x)}\n\n`).join('') + 'data: [DONE]\n\n');
+}); }); await new Promise(r => oa.listen(0, '127.0.0.1', r));
+await panel.js(`document.getElementById('gear').click(); document.getElementById('provAdd').click()`); const oaUrl = `127.0.0.1:${oa.address().port}`;
+await fill({ epName: 'Acme', epUrl: oaUrl, epKey: 'wrong' }); ok('a name is used once', await result(/✗/), /another provider has that name/);
+await fill({ epName: 'Openish', epUrl: oaUrl, epKey: 'wrong', epModel: 'flash' }); ok('a wrong key shows up', await result(/failed/), /bad key/);
+await fill({ epKey: 'oa-key', epModel: '' }); ok('lists the models', await result(/found/), /2 models found/); await fill({ epModel: 'flash' }); ok('speaks OpenAI', await result(/✓/), /✓ flash answered/);
+await fill({ epName: 'Renamed' }); await result(/✓/); ok('renamed, key kept', JSON.stringify(await api('/providers')), /"name":"Renamed"(?=[\s\S]*"hasKey":true)(?![\s\S]*oa-key)/);
+await panel.js(`document.getElementById('pmodel').value = 'pro'; document.getElementById('pmodel').onchange()`); await until(async () => (await api('/providers')).some(p => p.model === 'pro')); await shot('/tmp/ttw-panel-6.png');
+await page(`location.href = '${U}/two.html'`); await panel.js(`document.getElementById('gear').click(); newConvo()`); calls.length = 0; await go('Read the page.'); await idle();
+ok('an OpenAI-style model used the browser', await logText(), /Renamed: pro[\s\S]*I read: /); ok('… as the chosen model', [...new Set(calls.map(c => c.model))].join(), /^pro$/); await shot('/tmp/ttw-panel-7.png');
+await panel.js(`document.getElementById('gear').click()`); await until(() => panel.js(`document.getElementById('epName').value === 'Renamed'`)); await panel.js(`document.getElementById('epDelete').click(); document.getElementById('epDelete').click()`); await until(() => panel.js(`document.getElementById('provider').value === 'claude'`));
+ok('deleted, back to the Claude login', `${(await api('/providers')).map(p => p.name)} ${await panel.js(`document.getElementById('provider').value`)}`, /^Acme claude$/);
+for (const p of await api('/providers')) await api(`/providers/${p.id}`, undefined, 'DELETE'); oa.closeAllConnections(); oa.close();
 finish();
