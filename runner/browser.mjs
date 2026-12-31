@@ -10,19 +10,26 @@ const NAV = new Set(['open', 'tabnew']);
 
 export class Bridge {
   constructor() { this.waiting = new Map(); this.queue = []; this.pending = new Map(); this.last = 0; this.seen = new Map(); }
-  get connected() { return Date.now() - this.last < 35000; }
+  // The extension always has a poll open, except for a moment between two. Closing Chrome's last window on a Mac stops the
+  // extension while Chrome lives on, so a poll that dropped has to count as gone soon, not when it would have timed out.
+  get connected() { return this.waiting.size > 0 || Date.now() - this.last < 5000; }
+  async ready(open, ms = 45000) { // waits for a live poll; if there is none, has `open` bring Chrome back
+    const until = async t => { for (const end = Date.now() + t; !this.waiting.size && Date.now() < end;) await new Promise(r => setTimeout(r, 100)); return this.waiting.size > 0; };
+    return await until(3000) || (await open?.(), until(open ? ms : 0));
+  }
+  touch(client) { this.last = Date.now(); this.seen.set(client, this.last); }
   // GET /bridge?client=…: hands over the next command for that browser, or 204 after 20 s.
   poll(client, res) {
-    this.last = Date.now(); this.seen.set(client, this.last); this.client = client;
+    this.touch(client); this.client = client;
     const i = this.queue.findIndex(c => !c.client || c.client === client || !this.fresh(c.client));
-    if (i >= 0) return this.hand(res, this.queue.splice(i, 1)[0]);
+    if (i >= 0) return this.hand(res, this.queue.splice(i, 1)[0], client);
     this.waiting.get(client)?.done();
-    const t = setTimeout(() => w.done(), 20000), w = { res, done: () => { clearTimeout(t); if (this.waiting.get(client) === w) this.waiting.delete(client); if (!res.writableEnded) { res.writeHead(204); res.end(); } } };
+    const t = setTimeout(() => w.done(), 20000), w = { res, done: () => { clearTimeout(t); this.touch(client); if (this.waiting.get(client) === w) this.waiting.delete(client); if (!res.writableEnded) { res.writeHead(204); res.end(); } } };
     this.waiting.set(client, w); res.on('close', () => { clearTimeout(t); if (this.waiting.get(client) === w) this.waiting.delete(client); });
     w.t = t;
   }
-  fresh(client) { return Date.now() - (this.seen.get(client) ?? 0) < 35000; }
-  hand(res, cmd) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(cmd)); }
+  fresh(client) { return this.waiting.has(client) || Date.now() - (this.seen.get(client) ?? 0) < 5000; }
+  hand(res, cmd, client) { this.touch(client); res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(cmd)); }
   send(cmd, { client, timeout = 60000 } = {}) {
     if (!this.connected) return Promise.reject(Error('the Take the Wheel extension is not connected. Open Chrome; if it is open, reload the extension in chrome://extensions and check the token in its panel.'));
     if (client && !this.fresh(client)) client = undefined; // that service worker is gone; its replacement has a new id
@@ -32,7 +39,7 @@ export class Bridge {
       this.pending.set(c.id, { ok, no, t });
     });
     const w = this.waiting.get(c.client);
-    if (w) { this.waiting.delete(c.client); clearTimeout(w.t); this.hand(w.res, c); } else this.queue.push(c);
+    if (w) { this.waiting.delete(c.client); clearTimeout(w.t); this.hand(w.res, c, c.client); } else this.queue.push(c);
     return p;
   }
   reply({ id, result, error, code, host }) { // POST /bridge

@@ -129,11 +129,13 @@ function stopRun(run) {
   const c = run.child; if (!c) return; c.kill('SIGINT'); setTimeout(() => c.exitCode === null && c.signalCode === null && c.kill('SIGKILL'), 3000);
 }
 const browserOp = (run, op, args = {}) => perform(run, op, args, { bridge, deny: blocked.list, allowed, dirs: [SHOTS, FILES], secrets });
+// Chrome without a window (macOS) or not running at all: opening it, in the background, starts the extension.
+const wake = () => bridge.ready(process.platform === 'darwin' && !process.env.TTW_PORT ? () => sh('open', ['-ga', 'Google Chrome']) : null);
 // Commands from a shell outside any run (you, or Claude Code): one long-lived pseudo-run with its own tab.
 const CLI = { id: 'cli', mode: 'auto', sites: new Set() };
 async function cliOp(op, args) {
   const begin = url => bridge.send({ run: 'cli', op: 'begin', args: { url }, policy: { deny: blocked.list } }, {});
-  try { return await browserOp(CLI, op, args); } catch (e) { if (!/this run has no tab|this run has ended|all of this run's tabs/.test(e.message)) throw e; await begin(); return browserOp(CLI, op, args); }
+  await wake(); try { return await browserOp(CLI, op, args); } catch (e) { if (!/this run has no tab|this run has ended|all of this run's tabs/.test(e.message)) throw e; await begin(); return browserOp(CLI, op, args); }
 }
 
 const WIN = process.platform === 'win32'; // npm global installs are .cmd shims on Windows; spawn/execFile need shell:true to resolve them
@@ -262,7 +264,7 @@ async function startTask(body, run) {
   if (lab) tab = 'Sessions "instructions" and "vm" are already bound to their tabs.'; // the panel bound them: only the extension can focus tabs
   else {
     try {
-      const b = await bridge.send({ run: run.id, op: 'begin', args: newTab || tabId == null ? { url: startUrl } : { tabId }, policy: { deny: blocked.list } }, { client: run.client, timeout: 30000 });
+      await wake(); const b = await bridge.send({ run: run.id, op: 'begin', args: newTab || tabId == null ? { url: startUrl } : { tabId }, policy: { deny: blocked.list } }, { client: run.client, timeout: 30000 });
       run.browser = true; tab = `Current tab: ${b.url || 'a new empty tab'}.`;
     } catch (e) { send({ kind: 'done', text: `Could not take control of the tab: ${e.message}`, error: true, subtype: 'error', cost: 0, turns: 0 }); return finish(run, 1); }
   }
@@ -469,7 +471,6 @@ function launch(body) {
 }
 // Due tasks run in a background tab; a Mac that was asleep runs a missed one once when it wakes.
 async function runSchedule(s) {
-  if (!bridge.connected && process.platform === 'darwin' && !process.env.TTW_PORT) { await sh('open', ['-ga', 'Google Chrome']); for (let i = 0; i < 45 && !bridge.connected; i++) await new Promise(r => setTimeout(r, 1000)); }
   const run = launch({ ...s.settings, task: s.task, title: `⏰ ${s.title}`, startUrl: s.url, newTab: true, source: 'schedule' });
   schedules.put({ id: s.id, last: { at: Date.now(), run: run.id, status: 'running' } });
   run.onEnd = r => { if (schedules.list.some(x => x.id === s.id)) schedules.put({ id: s.id, last: { at: Date.now(), run: r.id, status: r.status, text: clip(r.result?.text ?? '', 2000) } }); };

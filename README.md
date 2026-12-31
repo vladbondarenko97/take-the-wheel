@@ -180,7 +180,7 @@ Lab mode only: `node setup.mjs --lab` installs OpenCLI, and its extension comes 
 
 ## Using it
 
-Open the tab you want driven, click the Take the Wheel icon, type the task, and press **Go** (or ⌘↩). You can close the panel or switch tabs while it runs. **Stop** (or × on the page, or ⌥⇧X) ends the run and releases the tab. Chrome shows a "started debugging this browser" bar meanwhile; pressing Cancel there stops the run too. A message sent during a run is queued and goes out when it ends.
+Open the tab you want driven, click the Take the Wheel icon, type the task, and press **Go** (or ⌘↩). You can close the panel or switch tabs while it runs. On a Mac, Chrome stops its extensions when its last window closes; the runner then opens a window in the background before the next task. **Stop** (or × on the page, or ⌥⇧X) ends the run and releases the tab. Chrome shows a "started debugging this browser" bar meanwhile; pressing Cancel there stops the run too. A message sent during a run is queued and goes out when it ends.
 
 - **Conversations.** ＋ starts one, the dropdown switches, 🗑 deletes. Typing in an existing conversation resumes the same Claude session (the button says **Continue**), so it remembers everything instead of re-exploring. Start a new one for unrelated tasks, because every follow-up re-reads the whole history.
 - **Handoffs.** Say "pause", "wait" or "stop at…" and it stops there. It also stops on logins, CAPTCHAs and questions only you can answer, ending with an amber **Waiting for you** card. Do your part, then reply ("done, continue").
@@ -268,3 +268,7 @@ For `test/quiz.html`, try: *"Answer every question on this quiz, fill name Ada L
 ## Roadmap
 
 OS sandbox for the agent process · screenshots inside recorded workflows · network capture inside cross-origin frames
+
+## License
+
+Free to use, change and sell, with credit. Not for training machine learning models. Source-available, not open source: see [LICENSE](LICENSE).

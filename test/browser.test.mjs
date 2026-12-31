@@ -55,3 +55,11 @@ test('shortcuts expand, and a store survives a reload', () => {
   assert.equal(slug('My Daily Check!'), 'my-daily-check');
   const s = new Store(join(dir, 's.json')), x = s.put({ a: 1 }); s.put({ id: x.id, b: 2 }); assert.deepEqual(new Store(join(dir, 's.json')).list, [{ a: 1, id: x.id, b: 2 }]); s.del(x.id); assert.equal(new Store(join(dir, 's.json')).list.length, 0);
 });
+
+test('a dropped poll counts as gone, and ready() brings the browser back', async () => {
+  const b = new Bridge(), res = () => { const h = {}; return { on: (e, f) => { h[e] = f; }, drop: () => h.close(), writeHead() {}, end(x) { this.got = x; } }; };
+  const old = res(); b.poll('a', old); assert.ok(b.connected && await b.ready());
+  old.drop(); b.last -= 6000; b.seen.set('a', b.last); assert.equal(b.connected, false);
+  let opened = 0; const fresh = res(); assert.ok(await b.ready(() => { opened++; b.poll('b', fresh); })); assert.equal(opened, 1);
+  const p = b.send({ op: 'x' }, { client: 'a' }), c = JSON.parse(fresh.got); assert.equal(c.op, 'x'); b.reply({ id: c.id, result: 7 }); assert.equal(await p, 7);
+});

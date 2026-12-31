@@ -1,6 +1,7 @@
 {
   "name": "take-the-wheel",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "description": "Chrome side panel where Claude drives your logged-in tab",
   "engines": {
