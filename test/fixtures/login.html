@@ -1,3 +1,3 @@
 <!doctype html><title>Sign in</title><h1>Sign in to Demo</h1>
-<form onsubmit="event.preventDefault(); document.body.innerHTML = pw.value === 'open-sesame' && code.value === '424242' ? '<h1>Welcome back, Ada</h1><p>Your order total is $18.40.</p><button onclick=&quot;document.body.dataset.sent = 1; this.replaceWith(\'Order submitted, number 7781\')&quot;>Submit order</button>' : '<h1>Wrong login</h1>'">
+<form onsubmit="event.preventDefault(); if (pw.value !== 'open-sesame' || code.value !== '424242') { err.textContent = 'Wrong password or code'; return; } document.body.innerHTML = '<h1>Welcome back, Ada</h1><p>Your order total is $18.40.</p><button onclick=&quot;document.body.dataset.sent = 1; this.replaceWith(\'Order submitted, number 7781\')&quot;>Submit order</button>'"><p id="err"></p>
 <label>Password <input type="password" id="pw"></label> <label>One-time code <input id="code" autocomplete="one-time-code"></label> <button>Sign in</button></form>

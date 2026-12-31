@@ -505,7 +505,8 @@ const ROUTES = {
   },
   // The user's answer goes straight into a field (a one-time code, a password): the agent only learns that it was filled.
   'POST /askinto': async ({ run: id, text, op }) => {
-    const run = runs.get(id); if (!run) throw Error('no such run'); const { url } = await browserOp(run, 'where'), host = new URL(url).hostname;
+    const run = runs.get(id); if (!run) throw Error('no such run'); await browserOp(run, 'scroll', { target: op.target }); // fails now if the field is gone, instead of after the user typed a code that expires
+    const { url } = await browserOp(run, 'where'), host = new URL(url).hostname;
     const answer = await run.ask({ text: `${text}\n\n(Your answer is typed into ${host} and not shown to the agent.)`, secret: true }); if (answer == null) return { filled: false };
     await browserOp(run, 'fill', { ...op, text: answer, onHost: host, secret: undefined, hide: true }); return { filled: true };
   },
