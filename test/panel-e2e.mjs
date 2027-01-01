@@ -95,6 +95,13 @@ ok('mcp: blocked sites hold', txt(await call('browser_task', { task: 'x', url: '
 ok('mcp: no raw commands on /mcp', JSON.stringify(await api('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'browser', arguments: { args: ['tabs'] } } })), /no tool browser/);
 const raw = (...args) => call('browser', { args }, '/mcp/full'); ok('mcp/full: drives the page', txt(await raw('open', `${U}/engine.html`)) + txt(await raw('click', '#plain')) + txt(await raw('text')), /opened[\s\S]*clicked[\s\S]*plain true/); ok('mcp/full: look returns the picture', (await raw('look')).content[1]?.mimeType, /image\/png/); ok('mcp/full: no nested runs', txt(await raw('run', 'x')), /not available/); await raw('close');
 
+// 7c. followed by a program (the assistant): start, live picture, question, answer, result, last picture
+const pic = async id => { const r = await fetch(`http://127.0.0.1:${PORT}/runs/${id}/frame`, { headers: { authorization: `Bearer ${TOKEN}` } }); return `${r.status} ${r.headers.get('content-type')} ${(await r.arrayBuffer()).byteLength}`; };
+const s1 = (await api('/start', { task: 'Click the "Save draft" button, then quote the line directly under the heading, whatever it says.', startUrl: `${U}/engine.html`, permission: 'ask' })).id, view = () => api(`/runs/${s1}`);
+const asked = await until(async () => { const v = await view(); return v.ask && v; }, 90000); ok('live: the question', JSON.stringify(asked.ask), /Allow actions[\s\S]*Allow for this run[\s\S]*"secret":false/); ok('live: a picture while it runs', await pic(s1), /^200 image\/jpeg \d{4,}$/);
+await api('/answer', { id: asked.ask.id, answer: 'Allow for this run' }); const fin = await until(async () => { const v = await view(); return v.status !== 'running' && v; }, 120000); ok('live: the result', `${fin.status} ${fin.result?.text} ${fin.url}`, /^done [\s\S]*plain true[\s\S]*engine\.html/); ok('live: the last picture stays', await pic(s1), /^200 image\/png \d{4,}$/);
+ok('live: blocked sites hold', JSON.stringify(await api('/start', { task: 'x', startUrl: 'https://chase.com' })), /blocked/);
+
 // 8. any model behind an Anthropic-compatible server (a stand-in here): right address, key and model id
 const seen = []; const llm = http.createServer((q, r) => { let b = ''; q.on('data', d => b += d); q.on('end', () => {
   let j = {}; try { j = JSON.parse(b); } catch {} seen.push(`${q.url.split('?')[0]} ${q.headers['x-api-key'] ?? q.headers.authorization} ${j.model}`);

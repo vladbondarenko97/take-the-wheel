@@ -201,8 +201,8 @@ async function drag(tabId, from, to) {
 }
 
 // ---- reading
-async function shot(tabId, { region, full, max = 1280, format = 'png', quality } = {}) {
-  const d = await attach(tabId); await fx(tabId, 'hide');
+async function shot(tabId, { region, full, max = 1280, format = 'png', quality, overlay } = {}) { // overlay: keep our cursor and frame in the picture (the live view)
+  const d = await attach(tabId); if (!overlay) await fx(tabId, 'hide');
   try {
     const m = await cdp(tabId, 'Page.getLayoutMetrics'), v = m.cssVisualViewport, dpr = await evaluate(tabId, 'devicePixelRatio');
     const k = d.shot ?? 1; let clip;
@@ -213,7 +213,7 @@ async function shot(tabId, { region, full, max = 1280, format = 'png', quality }
     const r = await cdp(tabId, 'Page.captureScreenshot', { format, ...(quality ? { quality } : {}), clip: { ...clip, scale: want / dpr }, captureBeyondViewport: !!full }, 20000);
     if (!region && !full && format === 'png') d.shot = want;
     return { data: r.data, w: Math.round(clip.width * want), h: Math.round(clip.height * want) };
-  } finally { await fx(tabId, 'show'); }
+  } finally { if (!overlay) await fx(tabId, 'show'); }
 }
 async function evaluate(tabId, js) {
   await attach(tabId);

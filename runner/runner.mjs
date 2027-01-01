@@ -126,7 +126,7 @@ function watch(res, run, from = 0) {
 async function finish(run, code = 0, { close = false } = {}) {
   if (run.status !== 'running') return;
   for (const a of [...asks.values()]) if (a.run === run) a.settle(null);
-  if (run.source === 'mcp' && run.browser && !run.stopped) { // whoever asked isn't looking at Chrome: keep a picture and the address, and don't leave the tab behind unless the user has to go on in it
+  if (['mcp', 'assistant'].includes(run.source) && run.browser && !run.stopped) { // whoever asked isn't looking at Chrome: keep a picture and the address, and don't leave the tab behind unless the user has to go on in it
     const r = await Promise.race([browserOp(run, 'shot').catch(() => null), new Promise(r => setTimeout(r, 8000))]); run.shot = r?.data; run.url = (await browserOp(run, 'where').catch(() => null))?.url;
     close ||= !!run.result && !run.result.error && !/Waiting for you:/i.test(run.result.text ?? '');
   }
@@ -497,6 +497,16 @@ setInterval(() => {
     schedules.put({ id: s.id, next: nextRun(s.first, s.repeat, now) }); runSchedule(s).catch(e => schedules.put({ id: s.id, last: { at: now, status: 'failed', text: e.message } }));
   }
 }, 15000);
+// One run for a program that follows it: where it is, what it asks, what came out.
+const runView = r => { const a = [...asks].find(([, a]) => a.run === r), e = a && r.events.findLast(e => e.kind === 'ask' && e.id === a[0]);
+  return { ...runInfo(r), steps: r.events.filter(e => e.kind === 'step').map(e => e.text).slice(-40), ask: e ? { id: e.id, text: e.text, options: e.options ?? [], secret: !!e.secret } : null, result: r.result ? { text: r.result.text ?? '', error: !!r.result.error } : null, url: r.url, hasFrame: !!(r.shot || r.status === 'running' && r.browser) }; };
+// A picture of the run's tab now, or its last one. Viewers share one picture a second.
+async function frame(r) {
+  if (r.status !== 'running') return r.shot ? { type: 'image/png', data: r.shot } : null;
+  if (!r.browser) return null;
+  if (!r.frame || Date.now() - r.frame.at > 900) { const old = r.frame; r.frame = { at: Date.now(), p: browserOp(r, 'shot', { format: 'jpeg', quality: 60, max: 1000, overlay: true }).then(x => ({ type: 'image/jpeg', data: x.data }), () => old?.p ?? null) }; }
+  return r.frame.p;
+}
 const runInfo = r => ({ id: r.id, title: r.title, status: r.status, convo: r.convo, source: r.source, startedAt: r.startedAt, sessionId: r.sessionId, settings: r.settings });
 
 const ROUTES = {
@@ -528,6 +538,7 @@ const ROUTES = {
   },
   'POST /answer': ({ id, answer }) => { const a = asks.get(id); if (!a) throw Error('that question is closed'); a.settle(String(answer)); return {}; },
   'POST /stop': ({ run: id }) => { const l = id ? [runs.get(id)].filter(Boolean) : active(); l.forEach(stopRun); return { stopped: l.length }; },
+  'POST /start': body => { const no = refuse(body); if (no) throw Error(no[1]); return { id: launch({ ...body, newTab: true, source: 'assistant' }).id }; }, // like /task, without the stream: follow it with GET /runs/<id>
   'GET /runs': () => [...runs.values()].reverse().map(runInfo),
   'GET /shortcuts': () => shortcuts.list,
   'POST /shortcuts': b => { if (!b.prompt?.trim()) throw Error('the prompt is empty'); const name = slug(b.name || b.title); if (shortcuts.list.some(s => s.name === name && s.id !== b.id)) throw Error(`/${name} already exists`); return shortcuts.put({ id: b.id, name, title: b.title || name, prompt: b.prompt, url: b.url ?? '', ...(b.steps ? { steps: b.steps } : {}) }); },
@@ -617,6 +628,10 @@ http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x'), path = url.pathname, key = `${req.method} ${path}`; let m;
   if (key === 'GET /bridge') return bridge.poll(url.searchParams.get('client') ?? '', res);
   if (req.method === 'GET' && (m = path.match(/^\/runs\/(\w+)\/events$/))) { const run = runs.get(m[1]); return run ? watch(res, run, Number(url.searchParams.get('from')) || 0) : json(res, 404, { error: 'no such run' }); }
+  if (req.method === 'GET' && (m = path.match(/^\/runs\/(\w+)(\/frame)?$/))) {
+    const run = runs.get(m[1]); if (!run) return json(res, 404, { error: 'no such run' }); if (!m[2]) return json(res, 200, runView(run));
+    const f = await frame(run); if (!f) return json(res, 404, { error: 'no picture yet' }); res.writeHead(200, { 'content-type': f.type, 'cache-control': 'no-store' }); return res.end(Buffer.from(f.data, 'base64'));
+  }
   const body = req.method === 'POST' ? await readBody(req) : {};
   if (path === '/mcp' || path === '/mcp/full') { if (req.method !== 'POST') return json(res, 405, { error: 'POST only' }); const r = await mcp(body, path === '/mcp/full'); return r ? json(res, 200, r) : res.writeHead(202).end(); }
   // A command can wait minutes for the user, longer than fetch() waits for a response: send leading spaces (still valid JSON) meanwhile.
