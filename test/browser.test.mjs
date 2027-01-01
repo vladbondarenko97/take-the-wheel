@@ -63,3 +63,8 @@ test('a dropped poll counts as gone, and ready() brings the browser back', async
   let opened = 0; const fresh = res(); assert.ok(await b.ready(() => { opened++; b.poll('b', fresh); })); assert.equal(opened, 1);
   const p = b.send({ op: 'x' }, { client: 'a' }), c = JSON.parse(fresh.got); assert.equal(c.op, 'x'); b.reply({ id: c.id, result: 7 }); assert.equal(await p, 7);
 });
+
+test('a damaged site list stops the runner instead of blocking nothing', () => {
+  const f = join(mkdtempSync(join(tmpdir(), 'ttw-')), 'blocked.json'); assert.deepEqual(new Allowed(f).list, []);
+  for (const bad of ['["chase.c', '', '{}']) { writeFileSync(f, bad); assert.throws(() => new Allowed(f), /Fix or delete it/); }
+});

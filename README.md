@@ -97,6 +97,21 @@ ttw close
 ttw run "find the cheapest 1 oz gold eagle on eBay" --model sonnet   # or hand a whole task to an agent
 ```
 
+### For other agents (MCP)
+
+The runner is also an MCP server, so any agent on your Mac can use your browser. Two addresses, same token (`runner/.token`, sent as `Authorization: Bearer …`):
+
+| Address | For | Tools |
+|---|---|---|
+| `http://127.0.0.1:19826/mcp` | Assistants and chat apps | `browser_task` (give it a job, get the result), `browser_check`, `browser_answer`, `browser_stop`, `browser_list` |
+| `http://127.0.0.1:19826/mcp/full` | Agents that want to drive the page themselves | the same, plus `browser`: every `ttw` command, with screenshots as images |
+
+```bash
+claude mcp add --transport http take-the-wheel http://127.0.0.1:19826/mcp/full --header "Authorization: Bearer $(cat runner/.token)"
+```
+
+A task started this way runs in a background tab and closes it when done. Your blocked sites apply. When it needs you, the calling agent gets the question and passes back your answer, and you get a notification. Passwords and codes can only be answered in the side panel. Full autonomy can't be turned on over MCP.
+
 ## 🔒 Case study: the allowlist that wasn't
 
 > **TL;DR:** A harmless-looking `pwd` revealed that the agent's allowlist wasn't the real boundary. Tracing the root cause showed the same gap gave the agent the user's **GitHub credentials** and **local files**. The fix is a deterministic policy layer in front of every tool call, proven before and after on live runs and enforced in CI.

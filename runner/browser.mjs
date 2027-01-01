@@ -1,7 +1,7 @@
 // The runner's side of the browser bridge: queues commands for the extension's engine (which long-polls GET /bridge),
 // and holds the policy the agent can't argue with: blocked sites, per-site approval, plan approval, upload folders.
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, sep } from 'node:path';
 
 const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json', '.md': 'text/markdown', '.html': 'text/html', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
@@ -50,10 +50,13 @@ export class Bridge {
 
 // A list of sites the user keeps: "Always allow" (permission mode "ask"), and sites to stay off (empty unless they add some).
 export class Allowed {
-  constructor(file) { this.file = file; try { this.list = JSON.parse(readFileSync(file, 'utf8')); } catch { this.list = []; } }
+  constructor(file) { // only a missing file is an empty list: a damaged one must not quietly mean "nothing is blocked"
+    this.file = file; try { this.list = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw Error(`${file} can't be read (${e.message}). Fix or delete it.`); this.list = []; }
+    if (!Array.isArray(this.list)) throw Error(`${file} should hold a list of sites. Fix or delete it.`);
+  }
   add(h) { if (!this.list.includes(h)) { this.list.push(h); this.save(); } }
   remove(h) { this.list = this.list.filter(x => x !== h); this.save(); }
-  save() { writeFileSync(this.file, JSON.stringify(this.list)); }
+  save() { writeFileSync(this.file + '.tmp', JSON.stringify(this.list)); renameSync(this.file + '.tmp', this.file); console.error(`${new Date().toISOString()} ${basename(this.file)}: ${this.list.join(', ') || '(empty)'}`); } // the log shows when a list changed
 }
 
 // Local files may only reach a page from these folders (what the user attached, screenshots, GIFs, this run's downloads).

@@ -1,7 +1,7 @@
 // Take the Wheel runner: side panel / schedule / CLI -> claude -p -> ttw -> the extension's engine. Node >= 20, no deps.
 // Runs belong to the runner, not to whoever is watching: closing the panel only stops the stream, and it can be picked up again.
 import http from 'node:http';
-import { spawn, execFile } from 'node:child_process';
+import { spawn, spawnSync, execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -12,6 +12,7 @@ import { APPROVED, region, check as bedrockCheck } from './bedrock.mjs';
 import { Bridge, Allowed, perform } from './browser.mjs';
 import { Secrets } from './secrets.mjs';
 import { serve } from './openai.mjs';
+import { makeMcp, shotPath } from './mcp.mjs';
 import { Store, nextRun, REPEATS, expand, slug, stepLine } from './library.mjs';
 import { wordLimit, countWords, stripMeta } from './writing.mjs';
 
@@ -102,7 +103,7 @@ const active = () => [...runs.values()].filter(r => r.status === 'running');
 const asks = new Map(); // ask id -> { run, resolve }
 function newRun(kind, body, meta) {
   const run = { id: randomBytes(6).toString('hex'), kind, title: String(body.title || body.task).slice(0, 80), convo: body.convo, source: body.source ?? 'panel', startedAt: Date.now(), status: 'running',
-    events: [], subs: new Set(), child: null, client: body.client, mode: ['ask', 'plan', 'full'].includes(body.permission) ? body.permission : 'auto', sites: new Set(), planned: false, settings: body.settings };
+    provider: body.provider, events: [], subs: new Set(), child: null, client: body.client, mode: ['ask', 'plan', 'full'].includes(body.permission) ? body.permission : 'auto', sites: new Set(), planned: false, settings: body.settings };
   const send = tap(meta, ev => { ev = { ...ev, seq: run.events.length }; run.events.push(ev); if (ev.kind === 'session') run.sessionId = ev.id; for (const s of run.subs) s.write(`data: ${JSON.stringify(ev)}\n\n`); });
   run.send = ev => { if (run.status !== 'running') return; if (ev.kind === 'done' && run.unpriced) ev = { ...ev, cost: 0, unpriced: true }; if (ev.kind === 'done') run.result = ev; send(ev); };
   run.ask = ({ text, options = [], secret }) => new Promise(resolve => {
@@ -125,6 +126,10 @@ function watch(res, run, from = 0) {
 async function finish(run, code = 0, { close = false } = {}) {
   if (run.status !== 'running') return;
   for (const a of [...asks.values()]) if (a.run === run) a.settle(null);
+  if (run.source === 'mcp' && run.browser && !run.stopped) { // whoever asked isn't looking at Chrome: keep a picture and the address, and don't leave the tab behind unless the user has to go on in it
+    const r = await Promise.race([browserOp(run, 'shot').catch(() => null), new Promise(r => setTimeout(r, 8000))]); run.shot = r?.data; run.url = (await browserOp(run, 'where').catch(() => null))?.url;
+    close ||= !!run.result && !run.result.error && !/Waiting for you:/i.test(run.result.text ?? '');
+  }
   if (run.browser) await bridge.send({ run: run.id, op: 'end', args: { close } }, { client: run.client, timeout: 8000 }).catch(() => {});
   if (run.kind === 'lab') await unbind();
   run.send({ kind: 'end', code }); run.status = run.stopped ? 'stopped' : run.result?.error || !run.result ? 'failed' : 'done';
@@ -589,6 +594,20 @@ const ROUTES = {
   'POST /bedrock/check': async b => { const r = await bedrockCheck(b.model); emit('check', { k: 'bedrock_check', ...r }); return r; },
   'GET /stats': (_, url) => stats(url.searchParams.get('session')),
 };
+// ---- other agents (mcp.mjs)
+const TTW_BIN = join(HERE, 'bin', 'ttw'), mcp = makeMcp({ runs, asks, stop: stopRun, shortcuts: () => shortcuts.list,
+  start: body => { const no = refuse(body); if (no) throw Error(no[1]); return launch(body); },
+  provider: name => (name === 'bedrock' ? name : providers.list.find(p => p.name.toLowerCase() === String(name).toLowerCase())?.id) ?? (() => { throw Error(`no provider called ${name}; there are: ${['bedrock', ...providers.list.map(p => p.name)].join(', ')}`); })(),
+  help: (r => r.stdout + r.stderr)(spawnSync(process.execPath, [TTW_BIN, 'help'], { encoding: 'utf8' })).split('\n').filter(l => !/^(User|Yours):/.test(l)).join('\n').trim(),
+  command: args => new Promise(done => execFile(process.execPath, [TTW_BIN, ...args], { env: ENV, timeout: 320000, maxBuffer: 2e7 }, (e, out) => { const text = (out + (e && !out ? e.message : '')).trim(), f = shotPath(text, SHOTS); let image; try { image = f && readFileSync(f).toString('base64'); } catch {} done({ text, error: !!e, image }); })) });
+// Why a task can't start, as [HTTP status, message], or nothing.
+const refuse = body => {
+  if (!body.task?.trim()) return [400, 'empty task'];
+  if (body.sessionId && !/^[0-9a-f-]{36}$/.test(body.sessionId)) return [400, 'bad sessionId'];
+  for (const u of [body.tabUrl, body.startUrl]) if (u && denied(u) && !(u === body.tabUrl && (body.writing || body.newTab))) return [403, `${new URL(u).hostname} is on your blocked sites (⚙)`];
+  if (active().length >= MAX_RUNS) return [409, `${MAX_RUNS} tasks are already running`];
+  if (body.lab && active().some(r => r.kind === 'lab' || r.kind === 'plan')) return [409, 'a lab task is already running'];
+};
 http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   if (origin && !origin.startsWith('chrome-extension://')) return json(res, 403, { error: 'bad origin' });
@@ -599,20 +618,17 @@ http.createServer(async (req, res) => {
   if (key === 'GET /bridge') return bridge.poll(url.searchParams.get('client') ?? '', res);
   if (req.method === 'GET' && (m = path.match(/^\/runs\/(\w+)\/events$/))) { const run = runs.get(m[1]); return run ? watch(res, run, Number(url.searchParams.get('from')) || 0) : json(res, 404, { error: 'no such run' }); }
   const body = req.method === 'POST' ? await readBody(req) : {};
+  if (path === '/mcp' || path === '/mcp/full') { if (req.method !== 'POST') return json(res, 405, { error: 'POST only' }); const r = await mcp(body, path === '/mcp/full'); return r ? json(res, 200, r) : res.writeHead(202).end(); }
   // A command can wait minutes for the user, longer than fetch() waits for a response: send leading spaces (still valid JSON) meanwhile.
   const beat = setInterval(() => { if (/^\/(browser|ask|plan)$/.test(path)) { if (!res.headersSent) res.writeHead(200, { 'content-type': 'application/json' }); res.write(' '); } }, 60000);
   res.on('close', () => clearInterval(beat));
   try {
     if (key === 'POST /task' || key === 'POST /lab/plan') {
-      if (!body.task?.trim()) return json(res, 400, { error: 'empty task' });
-      if (body.sessionId && !/^[0-9a-f-]{36}$/.test(body.sessionId)) return json(res, 400, { error: 'bad sessionId' });
-      for (const u of [body.tabUrl, body.startUrl]) if (u && denied(u) && !(u === body.tabUrl && (body.writing || body.newTab))) return json(res, 403, { error: `${new URL(u).hostname} is on your blocked sites (⚙)` });
-      if (active().length >= MAX_RUNS) return json(res, 409, { error: `${MAX_RUNS} tasks are already running` });
-      if (body.lab && active().some(r => r.kind === 'lab' || r.kind === 'plan')) return json(res, 409, { error: 'a lab task is already running' });
+      const no = refuse(body); if (no) return json(res, no[0], { error: no[1] });
       return watch(res, launch({ ...body, labPlan: key === 'POST /lab/plan' }));
     }
     if ((m = key.match(/^POST \/schedules\/([\w-]+)\/run$/))) { const s = schedules.list.find(s => s.id === m[1]); if (!s) throw Error('no such schedule'); return json(res, 200, { run: (await runSchedule(s)).id }); }
-    if ((m = key.match(/^DELETE \/(shortcuts|schedules|allowed|blocked|secrets|providers)\/(.+)$/))) { const id = decodeURIComponent(m[2]); m[1] === 'allowed' ? allowed.remove(id) : m[1] === 'blocked' ? blocked.remove(id) : m[1] === 'secrets' ? secrets.del(id) : m[1] === 'providers' ? (providers.del(id), secrets.del('_p_' + id)) : (m[1] === 'shortcuts' ? shortcuts : schedules).del(id); return json(res, 200, {}); }
+    if ((m = key.match(/^DELETE \/(shortcuts|schedules|allowed|blocked|secrets|providers)\/(.+)$/))) { const id = decodeURIComponent(m[2]); m[1] === 'allowed' ? allowed.remove(id) : m[1] === 'blocked' ? (console.error(`unblock ${id}: asked by ${origin ?? req.headers['user-agent']}`), blocked.remove(id)) : m[1] === 'secrets' ? secrets.del(id) : m[1] === 'providers' ? (providers.del(id), secrets.del('_p_' + id)) : (m[1] === 'shortcuts' ? shortcuts : schedules).del(id); return json(res, 200, {}); }
     if (!ROUTES[key]) return json(res, 404, { error: 'not found' });
     json(res, 200, await ROUTES[key](body, url) ?? {});
   } catch (e) { json(res, 422, { error: e.message, code: e.code }); }
