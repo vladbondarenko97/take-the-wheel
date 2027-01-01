@@ -150,9 +150,21 @@ async function point(tabId, a) {
 const MOD = { alt: 1, option: 1, ctrl: 2, control: 2, cmd: 4, meta: 4, command: 4, shift: 8 };
 const mods = s => String(s || '').toLowerCase().split('+').filter(Boolean).reduce((n, m) => { if (!MOD[m]) throw Error(`unknown modifier "${m}"`); return n | MOD[m]; }, 0);
 const BTN = { left: 1, right: 2, middle: 4 };
+// Moves the mouse to a point. In a tab the user can see, it travels there: a visible cursor glides over and the page gets real
+// moves along the way (menus that open on hover need them). In a background tab nobody watches, so it jumps.
+async function glide(tabId, to, o = {}) {
+  const d = await attach(tabId), t = await alive(tabId), from = d.mouse ?? { x: (t?.width ?? 800) / 2, y: (t?.height ?? 600) / 2 }, far = Math.hypot(to.x - from.x, to.y - from.y);
+  const ms = t?.active && far > 4 && (await chrome.windows.get(t.windowId).catch(() => null))?.state !== 'minimized' ? Math.min(450, 140 + far * 0.35) : 0;
+  const move = p => cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, ...o }, 4000);
+  if (ms) {
+    fx(tabId, 'cursor', { from, to, ms });
+    for (const end = Date.now() + ms; Date.now() < end;) { const k = 1 - (end - Date.now()) / ms, e = (1 - Math.cos(Math.PI * k)) / 2; await move({ x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e }).catch(() => {}); await sleep(25); }
+  }
+  d.mouse = { x: to.x, y: to.y }; await move(to);
+}
 async function mouse(tabId, { x, y }, { button = 'left', count = 1, hold = 0, modifiers = 0 } = {}) {
   const ev = (type, o = {}) => cdp(tabId, 'Input.dispatchMouseEvent', { type, x, y, modifiers, ...o });
-  await ev('mouseMoved');
+  await glide(tabId, { x, y }, { modifiers }); fx(tabId, 'cursor', { press: true });
   for (let i = 1; i <= count; i++) { await ev('mousePressed', { button, buttons: BTN[button], clickCount: i }); if (hold) await sleep(hold); await ev('mouseReleased', { button, clickCount: i }); }
 }
 const KEYS = { enter: ['Enter', 13, '\r'], return: ['Enter', 13, '\r'], tab: ['Tab', 9], escape: ['Escape', 27], esc: ['Escape', 27], backspace: ['Backspace', 8], delete: ['Delete', 46], space: [' ', 32, ' ', 'Space'], up: ['ArrowUp', 38], down: ['ArrowDown', 40], left: ['ArrowLeft', 37], right: ['ArrowRight', 39], home: ['Home', 36], end: ['End', 35], pageup: ['PageUp', 33], pagedown: ['PageDown', 34], insert: ['Insert', 45] };
@@ -181,7 +193,7 @@ async function drag(tabId, from, to) {
   const d = dbg.get(tabId); let data = null; d.drag = x => { data = x; };
   await cdp(tabId, 'Input.setInterceptDrags', { enabled: true });
   try {
-    await ev('mouseMoved', from, { button: 'none', buttons: 0 }); await ev('mousePressed', from);
+    await glide(tabId, from); await ev('mousePressed', from); fx(tabId, 'cursor', { from, to, ms: 300 }); d.mouse = { x: to.x, y: to.y };
     for (let i = 1; i <= 10 && !data; i++) { await ev('mouseMoved', { x: from.x + (to.x - from.x) * i / 10, y: from.y + (to.y - from.y) * i / 10 }).catch(() => {}); await sleep(20); }
     if (data) for (const type of ['dragEnter', 'dragOver', 'drop']) { await cdp(tabId, 'Input.dispatchDragEvent', { type, x: to.x, y: to.y, data }); await sleep(30); } // native HTML5 drag-and-drop
     await ev('mouseReleased', to, { buttons: 0 });
@@ -264,6 +276,8 @@ const clickOp = (o = {}) => async (t, a) => {
   if (!at.forced) await mouse(t, at, { ...o, count: a.count ?? o.count, hold: a.hold, modifiers: mods(a.mods) });
   return { did: `${a.hold ? 'held' : o.verb ?? 'clicked'} ${at.what}${at.forced ? ' (from script)' : ''}`, at };
 };
+// fill and select set the value directly; the cursor still goes there first, so the user sees where. Never a reason to fail.
+const visit = async (t, a) => { if ((await alive(t))?.active) try { await glide(t, await point(t, a)); } catch {} };
 const setCheck = want => async (t, a) => {
   const [r, f] = split(a.target), is = async () => (await page(t, f, 'state', r)).on;
   if (await is() === want) return { did: `already ${want ? 'checked' : 'unchecked'}` };
@@ -276,7 +290,7 @@ const setCheck = want => async (t, a) => {
 // act: changes the page (needs the site to be allowed, gets lifted shield + settle). The rest only read.
 const ACT = {
   click: clickOp(), rclick: clickOp({ button: 'right', verb: 'right-clicked' }), mclick: clickOp({ button: 'middle', verb: 'middle-clicked' }), dblclick: clickOp({ count: 2, verb: 'double-clicked' }), tripleclick: clickOp({ count: 3, verb: 'triple-clicked' }), hold: clickOp(),
-  hover: async (t, a) => { const at = await point(t, a); await cdp(t, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y }); return { did: `hovering ${at.what}`, at }; },
+  hover: async (t, a) => { const at = await point(t, a); await glide(t, at); return { did: `hovering ${at.what}`, at }; },
   drag: async (t, a) => { const to = await point(t, a.to); let from = await point(t, a.from); const to2 = a.to.target ? await point(t, a.to) : to; if (a.from.target) from = await point(t, a.from); await drag(t, from, to2); return { did: `dragged ${from.what} to ${to.what}`, at: to2 }; },
   type: async (t, a) => {
     let at; if (a.target || a.x != null) { at = await point(t, a); await mouse(t, at); }
@@ -285,8 +299,8 @@ const ACT = {
     return { did: `typed ${JSON.stringify(a.text.slice(0, 60))}${a.enter ? ' and pressed Enter' : ''}`, at };
   },
   key: async (t, a) => { for (let i = 0; i < (a.repeat ?? 1); i++) for (const k of a.keys) await key(t, k); return { did: `pressed ${a.keys.join(' ')}${a.repeat > 1 ? ` ×${a.repeat}` : ''}` }; },
-  fill: async (t, a) => { const [r, f] = split(a.target), x = await page(t, f, 'fill', r, a.text); if (x.rich) { if (a.text) await cdp(t, 'Input.insertText', { text: a.text }); else await key(t, 'delete'); } return { did: `filled ${typeof a.target === 'string' ? a.target : `"${a.target.name}"`} with ${a.secret || a.hide ? 'the saved value' : JSON.stringify(x.value ?? a.text.slice(0, 80))}` }; },
-  select: async (t, a) => { const [r, f] = split(a.target); return { did: `selected "${(await page(t, f, 'select', r, a.text)).value}"` }; },
+  fill: async (t, a) => { await visit(t, a); const [r, f] = split(a.target), x = await page(t, f, 'fill', r, a.text); if (x.rich) { if (a.text) await cdp(t, 'Input.insertText', { text: a.text }); else await key(t, 'delete'); } return { did: `filled ${typeof a.target === 'string' ? a.target : `"${a.target.name}"`} with ${a.secret || a.hide ? 'the saved value' : JSON.stringify(x.value ?? a.text.slice(0, 80))}` }; },
+  select: async (t, a) => { await visit(t, a); const [r, f] = split(a.target); return { did: `selected "${(await page(t, f, 'select', r, a.text)).value}"` }; },
   check: setCheck(true), uncheck: setCheck(false),
   upload: async (t, a) => {
     const d = await attach(t);

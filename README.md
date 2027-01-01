@@ -61,7 +61,7 @@ flowchart TB
 
 1. You type a task. The local **runner** starts `claude -p` with a purpose-built system prompt, Bash as its only tool, a turn limit and a dollar cap.
 2. The agent works through one command, **`ttw`**: read the page, click, type, open tabs, upload, wait, debug. The runner checks each command against your policy and hands it to the extension.
-3. The **engine** ([`extension/engine.js`](extension/engine.js)) carries it out through the Chrome DevTools Protocol, as real (trusted) input. Focus emulation makes a background tab behave as if it were in front, so you can keep working while it runs.
+3. The **engine** ([`extension/engine.js`](extension/engine.js)) carries it out through the Chrome DevTools Protocol, as real (trusted) input. Focus emulation makes a background tab behave as if it were in front, so you can keep working while it runs. In a tab you are watching, a cursor glides to each target, and the page gets real mouse movement along the way.
 4. Progress streams to the panel. The run belongs to the runner, so you can close the panel, come back, and find it where it is.
 
 No part of the browser side depends on a third-party extension, a remote feature flag or a hosted URL check. Only lab mode still uses [OpenCLI](https://github.com/jackwener/opencli).
@@ -256,7 +256,7 @@ The 📊 button in the panel shows success rate, median tool latency, average co
 
 ```bash
 npm test                          # guard, site policy, schedules, telemetry and Bedrock suites (also run in CI on every push)
-node test/engine-e2e.mjs          # 83 checks of every browser command in a throwaway Chromium; free
+node test/engine-e2e.mjs          # 86 checks of every browser command in a throwaway Chromium; free
 node test/panel-e2e.mjs           # the real side panel with live Haiku runs: approvals, reattach, recording, schedules, sign-in, other models; ~$0.20
 node test/guard-e2e.mjs           # live, across models: blocked commands and planted instructions; ~$0.30
 ```

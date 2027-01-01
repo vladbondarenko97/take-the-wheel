@@ -66,5 +66,9 @@ ok('do selects', await ttw('do', 'c1'), /c1 \*/); if (/FINISH (f\d+)/.test(q)) o
 // Recorded workflow: replay, with a changed value, and a step whose element moved.
 await api('/shortcuts', { name: 'flow', prompt: 'x', steps: [{ do: 'open', url: `${U}/engine.html` }, { do: 'fill', css: '#email', role: 'textbox', name: 'Email', text: 'old' }, { do: 'click', css: '#gone', role: 'button', name: 'Save draft' }] });
 ok('replay', await ttw('replay', 'flow', '--set', 'email=new@x.io'), /Replayed all 3 steps/); ok('… used the new value and found the moved button', await ttw('eval', 'email.value + out.textContent + document.getElementById("out").textContent'), /new@x\.io.*plain true/);
+// In a tab the user can see, the mouse travels (real moves along the way); in the background it jumps.
+await ttw('open', `${U}/engine.html`); await ttw('eval', "window.mv = []; document.addEventListener('mousemove', e => mv.push(e.isTrusted)); 1"); const moved = async (...a) => { await ttw(...a); return ttw('eval', "(() => { const r = `${mv.length} ${mv.every(Boolean)}`; mv = []; return r; })()"); };
+ok('background: one move', await moved('click', '#plain'), /^1 true$/); await ttw('tab', 'use', (await ttw('tabs')).match(/\* (\d+)/)[1], '--front');
+ok('in front: the mouse travels', await moved('hover', '#cv'), /^([5-9]|\d\d) true$/); ok('… to a field it fills too', await moved('fill', '#email', 'a@b.co'), /^([5-9]|\d\d) true$/);
 ok('close', await ttw('close'), /closed/);
 finish();

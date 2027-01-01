@@ -31,6 +31,8 @@
     .anim .icon { position: absolute; left: 7px; top: 7px; font-size: 15px; }
     .anim .ring { position: absolute; left: 24px; top: 24px; width: 6px; height: 6px; margin: -3px; border-radius: 50%; border: 2px solid #fff; animation: ring 1.1s ease-out .35s 2; opacity: 0; }
     .anim svg { position: absolute; left: 22px; top: 22px; width: 16px; filter: drop-shadow(0 1px 1px #0008); animation: tap 1.1s ease-in-out 2; }
+    .cursor { position: fixed; left: 0; top: 0; width: 22px; opacity: 0; filter: drop-shadow(0 0 5px #7b5cff) drop-shadow(0 2px 3px #0008); transition: opacity .2s; }
+    .cursor svg { display: block; transform-origin: 0 0; transition: transform .1s; } .cursor.press svg { transform: scale(.75); }
     .ripple { position: fixed; width: 12px; height: 12px; margin: -6px; border-radius: 50%; border: 3px solid #7b5cff; animation: ripple .7s ease-out forwards; }
     @keyframes flow { to { background-position: 300% 0; } }
     @keyframes hue { to { filter: hue-rotate(360deg); } }
@@ -49,8 +51,8 @@
     host = document.createElement('ttw-fx');
     host.style.cssText = 'all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647';
     root = host.attachShadow({ mode: 'closed' });
-    root.innerHTML = `<style>${CSS}</style><div class="glow"></div><div class="aura"></div><div class="shield" title="Take the Wheel is driving. Press × to stop."></div><div class="feed tr"></div><div class="pill">✦ Take the Wheel is driving <button title="Stop">×</button></div>`;
-    feed = root.querySelector('.feed');
+    root.innerHTML = `<style>${CSS}</style><div class="glow"></div><div class="aura"></div><div class="shield" title="Take the Wheel is driving. Press × to stop."></div><div class="feed tr"></div><div class="cursor">${CURSOR}</div><div class="pill">✦ Take the Wheel is driving <button title="Stop">×</button></div>`;
+    feed = root.querySelector('.feed'); cursor = root.querySelector('.cursor');
     shield = root.querySelector('.shield');
     root.querySelector('.pill button').onclick = () => globalThis.chrome?.runtime?.id && chrome.runtime.sendMessage('ttw:stop');
     document.documentElement.append(host);
@@ -64,7 +66,15 @@
   // The shield blocks the user's mouse while driving. The engine lifts it around each of its own actions, so its real
   // clicks reach the page. Tabs driven through OpenCLI (lab mode) get no shield: nothing there could lift it, and every
   // click would hit the shield and degrade to an untrusted script click.
-  let shield, liftTimer;
+  let shield, liftTimer, cursor;
+  // The agent's cursor: the engine says where it goes and how long that takes, and sends the real mouse along the same way.
+  function point({ from, to, ms, press }) {
+    if (!cursor) return;
+    if (press) { cursor.classList.add('press'); setTimeout(() => cursor.classList.remove('press'), 160); return; }
+    const at = p => ({ transform: `translate(${p.x}px, ${p.y}px)` });
+    cursor.style.opacity = 1; cursor.style.transform = at(to).transform;
+    if (ms && !matchMedia('(prefers-reduced-motion: reduce)').matches) cursor.animate([at(from), at(to)], { duration: ms, easing: 'ease-in-out' });
+  }
   const lift = up => { if (!shield) return; clearTimeout(liftTimer); shield.classList.toggle('lifted', up); if (up) liftTimer = setTimeout(() => lift(false), 20000); };
   function set(v, noShield) {
     on = !!v;
@@ -131,6 +141,7 @@
       if (!m?.ttw) return;
       if (m.ttw === 'lift' || m.ttw === 'drop') lift(m.ttw === 'lift');
       else if (m.ttw === 'hide' || m.ttw === 'show') { if (host) host.style.visibility = m.ttw === 'hide' ? 'hidden' : ''; }
+      else if (m.ttw === 'cursor') point(m);
       else set(m.ttw === 'on', m.noShield);
       reply(true);
     });
